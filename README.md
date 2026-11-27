@@ -19,14 +19,18 @@ is the app only.
   vanilla JS inline. Same pattern as `ignite-trip-app` and `missionbudget01`
   - see `APP TEMPLATES/family-web-app/TEMPLATE_PROCESS.md` in the vault for
   the reusable process this is built on.
-- **One pull at a time, built up from several per-account files.**
-  `STATE.pull` holds the in-progress ingestion session - Chris adds one
-  account's raw export at a time (`mergeAccountData()`, replace-by-account
-  so re-adding an account never double-counts) until all the accounts he
-  has files for are in, then marks it ready. There's no history of past
-  pulls kept in this app - once a pull is marked ready and a Claude Code
-  session has built the next handoff from it, "Start over" clears it for
-  the next one.
+- **One pull at a time, built up from several per-account files, added as
+  a batch.** `STATE.pull` holds the in-progress ingestion session - Chris
+  selects all of his raw exports at once (multi-file picker), each gets
+  auto-detected and queued (`PENDING_FILES`, transient - never saved),
+  answers whatever per-file questions come up inline (BoA Joint/Hamly, a
+  balance confirmation), then "Add all" merges everything in one pass
+  (`mergeAccountDataCore()`, replace-by-account so re-adding an account
+  never double-counts). Added 2026-11-27, replacing an earlier one-file-
+  at-a-time flow Chris found tedious on a day with a long file list. There's
+  no history of past pulls kept in this app - once a pull is marked ready
+  and a Claude Code session has built the next handoff from it, "Start
+  over" clears it for the next one.
 - **Firebase Realtime Database for sync** - reuses the existing
   `mcdonald-budget-01` project (same one `missionbudget01`'s dashboard
   uses), under a new path, `budget/ingest/current` - no new Firebase
@@ -38,8 +42,9 @@ is the app only.
 
 **Does:**
 - Parses Chris's raw per-institution bank-portal exports, one file per
-  account at a time - BoA (`parseBoAFile`), Delta (`parseDeltaFile`),
-  Ameris (`parseAmerisFile`), ported from the Claude-side
+  account, added as a batch (select all of them at once, added 2026-11-27)
+  - BoA (`parseBoAFile`), Delta (`parseDeltaFile`), Ameris
+  (`parseAmerisFile`), ported from the Claude-side
   `_budget_ingest_analysis/parse_raw_bank_exports.js` (validated there
   first against all six of Chris's real files - see that project's
   `AUTOMATION_ROADMAP.md`). BoA excludes pending/not-yet-posted rows;
@@ -68,11 +73,26 @@ is the app only.
   McDonald's-ChickfilA-Walmart special cases, then a lookup against
   `archive_reference_full.csv` (Chris selects this file too, each session -
   see **Known limitations**).
+- **Re-checks against the reference file if it arrives late** (added
+  2026-11-27, after Chris uploaded it *after* adding his account files
+  once and everything fell through to low-confidence as a result):
+  uploading or re-uploading `archive_reference_full.csv` automatically
+  re-runs `categorize()` on anything still unresolved
+  (`recategorizeNeedsReview()`) - never touches something already
+  resolved or flagged, those are Chris's own decisions. A
+  "Re-check unresolved transactions against the reference file" button
+  does the same thing on demand, without needing to re-select the file.
 - Lets Chris pick a category for anything that didn't match (a dropdown of
   every known sub, or type a new one).
 - Lets Chris flag anything - on purpose, or automatically when he types a
   brand-new sub name - as "needs Claude," since a new sub usually means a
   new catalog row decision this app can't make on its own.
+- **"Mark ready" no longer blocks on unresolved review items** (added
+  2026-11-27, Chris: on a day with a long transaction list he'd rather
+  finish the rest directly in the Excel handoff) - clicking it with items
+  still unresolved confirms how many and explains they'll go in as
+  low-confidence, instead of silently disabling the button until
+  everything's done.
 - Saves the whole staged pull to Firebase so a Claude Code session can read
   it when asked to build the next handoff.
 
@@ -164,6 +184,16 @@ full roadmap this fits into.
   once via the sanctioned `preview_start`/`launch.json` path) for reasons
   that weren't about the code itself - flagged here rather than
   overclaimed; worth a real click-through next time a server can run.
+- **The batch-upload flow (2026-11-27) was verified by simulating the
+  exact shipped pipeline in Node against all six real files** - detection,
+  the BoA Joint/Hamly answers, the balance confirmations, and the final
+  batch merge all reproduced the known-good result (121 transactions, all
+  7 balances correct). **Not verified live in a browser** - Chris had a
+  real pull already in progress in the live app when this was built, and
+  a live test would have meant touching that real staged Firebase data
+  mid-session, which wasn't worth the risk for a change this well-covered
+  by the Node simulation. Worth a real click-through once there's a
+  natural gap between pulls.
 
 ## Where things live
 
