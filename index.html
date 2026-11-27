@@ -337,6 +337,11 @@ function parseReferenceCSV(text){
 
 // ---------------- app state / render ----------------
 var REF = { refByKey: new Map(), subs: [] };
+// Batch-upload staging queue (added 2026-11-27, Chris: "doing it one at a
+// time is very tedious" - dump all 6-7 raw files at once, answer whatever
+// per-file questions come up, then add them all together). Purely
+// transient - never saved to localStorage or Firebase, unlike STATE.pull.
+var PENDING_FILES = [];
 
 function ensurePull(){
   if (!STATE.pull) STATE.pull = { pullDate: new Date().toISOString().slice(0,10), status:'staging', transactions: [], balances: [] };
@@ -349,7 +354,10 @@ function ensurePull(){
 // Cross-pull dedup against the live Excel T1 table still stays with the
 // Claude-side reconcile scripts (see the SCOPE NOTE above) - this is only
 // about not duplicating rows within this app's own current pull.
-function mergeAccountData(account, rawTxns, balanceEntry){
+// Pure state mutation, no save/render/sync - lets the batch-add handler
+// below merge several accounts in one pass before paying for those side
+// effects once, instead of once per file.
+function mergeAccountDataCore(account, rawTxns, balanceEntry){
   var p = ensurePull();
   p.transactions = p.transactions.filter(function(t){ return t.account !== account; });
   var cat_txns = rawTxns.map(function(t){
@@ -362,7 +370,32 @@ function mergeAccountData(account, rawTxns, balanceEntry){
   p.filesAdded = p.filesAdded || [];
   p.filesAdded = p.filesAdded.filter(function(f){ return f.account !== account; });
   p.filesAdded.push({ account: account, txnCount: cat_txns.length, balance: balanceEntry ? balanceEntry.balance : null, source: balanceEntry ? balanceEntry.source : 'none', addedAt: new Date().toISOString() });
+}
+function mergeAccountData(account, rawTxns, balanceEntry){
+  mergeAccountDataCore(account, rawTxns, balanceEntry);
   saveLocal(); render(); if (typeof FB!=='undefined') FB.scheduleWrite();
+}
+
+// Re-runs categorize() against whatever reference data is currently loaded,
+// for every transaction still sitting in "Needs your review" - added
+// 2026-11-27 after Chris uploaded the reference file AFTER adding his
+// account files: categorization only ran once, at add-time, against an
+// empty reference table, so everything landed as low-confidence even
+// though the merchants (GoDaddy, Chevron, Anthropic, etc.) were already in
+// the rulebook. Never touches something already resolved or flagged -
+// those are Chris's own decisions (or an already-correct auto-match), not
+// this function's to override.
+function recategorizeNeedsReview(){
+  if (!STATE.pull) return 0;
+  var changed = 0;
+  STATE.pull.transactions.forEach(function(t){
+    if (t.resolved || t.flaggedForClaude) return;
+    var cat = categorize(t.description, t.serial, REF.refByKey);
+    if (cat.confidence === 'high') changed++;
+    Object.assign(t, cat, { resolved: cat.confidence === 'high' });
+  });
+  saveLocal(); render(); if (typeof FB!=='undefined') FB.scheduleWrite();
+  return changed;
 }
 
 function render(){
@@ -408,25 +441,56 @@ function render(){
   wireAddFile();
   wireReview();
 }
+// A pending file is "ready" once it has a resolved account, parsed data,
+// no error, and (if it needs one) a typed balance.
+function pendingFileReady(pf){
+  if (!pf.account || pf.error || !pf.parsed) return false;
+  if (pf.needsBalance && isNaN(parseFloat(pf.balanceValue))) return false;
+  return true;
+}
+function renderPendingFileRow(pf, acctOpts){
+  var html = '<div class="txn' + (pf.error ? ' needs-review' : (pendingFileReady(pf) ? ' ok' : '')) + '" data-pf="'+pf.id+'">';
+  html += '<div class="txn-desc">'+esc(pf.filename)+'</div>';
+  if (pf.detectMsg) html += '<div class="txn-meta">'+esc(pf.detectMsg)+'</div>';
+  if (pf.error) html += '<div style="color:#9B2020; font-size:13px; margin-top:4px;">'+esc(pf.error)+'</div>';
+  if (pf.type === 'boa' && !pf.account){
+    html += '<div class="txn-controls"><button type="button" class="pf-boa" data-pf="'+pf.id+'" data-acct="boa joint">Joint</button><button type="button" class="pf-boa" data-pf="'+pf.id+'" data-acct="boa hamly">Hamly</button></div>';
+  } else if (!pf.account){
+    html += '<div class="txn-controls"><select class="pf-manual-account" data-pf="'+pf.id+'"><option value="">- choose account -</option>'+acctOpts+'</select></div>';
+  } else {
+    html += '<div class="txn-meta">Account: <strong>'+esc(accountInfo(pf.account).label)+'</strong> &middot; <button type="button" class="ghost pf-change" data-pf="'+pf.id+'">change</button></div>';
+  }
+  if (pf.needsBalance){
+    var label = pf.balanceReason === 'ameris'
+      ? 'Current balance - no balance column in Ameris exports'
+      : 'BoA’s own ending balance ($' + (pf.fileBalance!=null ? pf.fileBalance.toFixed(2) : '?') + ') may be wrong due to pending transactions - confirmed balance';
+    html += '<div class="txn-controls"><input type="number" step="0.01" class="freetext pf-balance" data-pf="'+pf.id+'" placeholder="'+esc(label)+'" value="'+esc(pf.balanceValue||'')+'"></div>';
+  }
+  html += '<div class="txn-controls"><button type="button" class="ghost pf-remove" data-pf="'+pf.id+'">Remove from this batch</button></div>';
+  html += '</div>';
+  return html;
+}
 function renderAddFileCard(){
   var p = STATE.pull;
   var added = (p && p.filesAdded) ? p.filesAdded : [];
   var acctOpts = ACCOUNTS.map(function(a){ return '<option value="'+a.value+'">'+esc(a.label)+'</option>'; }).join('');
-  var html = '<div class="card"><h2>Add a bank file</h2>';
+  var html = '<div class="card"><h2>Add bank files</h2>';
   html += '<div class="file-row"><label>Reference file - archive_reference_full.csv (optional, upload once - skip and everything lands in "needs your review")</label><input type="file" id="fileRef" accept=".csv"></div>';
+  html += '<button type="button" class="ghost" id="btnRecheckRef">Re-check unresolved transactions against the reference file</button>';
 
-  // Account is auto-detected from the file itself (added 2026-11-16, Chris:
-  // "having to make note of which account slows down the process") - Delta
-  // and Ameris are fully automatic, BoA only needs one Joint/Hamly tap since
-  // its own exports carry no account-identifying text at all.
-  html += '<div class="file-row"><label>Raw export file (.csv) - any BoA, Delta or Ameris export, no need to say which account</label><input type="file" id="addFile" accept=".csv,.CSV"></div>';
-  html += '<div id="detectStatus" style="display:none; font-size:13px; color:var(--muted); margin-bottom:8px;"></div>';
-  html += '<div class="file-row" id="boaChoiceRow" style="display:none;"><label>Which BoA account is this?</label><div class="txn-controls"><button type="button" id="boaJointBtn">Joint</button><button type="button" id="boaHamlyBtn">Hamly</button></div></div>';
-  html += '<div id="manualOverrideToggleWrap" style="display:none;"><button type="button" class="ghost" id="manualOverrideToggle">Not right? Choose account manually</button></div>';
-  html += '<div class="file-row" id="manualOverrideRow" style="display:none;"><label>Account</label><select id="addAccount"><option value="">- choose account -</option>' + acctOpts + '</select></div>';
-  html += '<div class="file-row" id="addBalanceRow" style="display:none;"><label id="addBalanceLabel">Current balance</label><input type="number" step="0.01" class="freetext" id="addBalanceInput" placeholder="e.g. 156.36"></div>';
-  html += '<div id="addFileError" style="display:none; color:#9B2020; font-size:13px; margin-bottom:8px;"></div>';
-  html += '<button class="primary" id="btnAddFile" disabled>Add this account</button>';
+  // Batch upload (added 2026-11-27, Chris: "doing it one at a time is very
+  // tedious" - select every raw file at once, answer whatever per-file
+  // questions come up below (BoA Joint/Hamly, a balance confirmation), then
+  // add them all together in one go instead of one full cycle per file.
+  html += '<div class="file-row" style="margin-top:12px;"><label>Raw export files (.csv) - select all of them at once, any mix of BoA/Delta/Ameris - account is detected per file</label><input type="file" id="addFiles" accept=".csv,.CSV" multiple></div>';
+  if (PENDING_FILES.length){
+    html += '<div id="pendingQueue">' + PENDING_FILES.map(function(pf){ return renderPendingFileRow(pf, acctOpts); }).join('') + '</div>';
+    var readyCount = PENDING_FILES.filter(pendingFileReady).length;
+    html += '<div id="queueError" style="display:none; color:#9B2020; font-size:13px; margin-bottom:8px;"></div>';
+    html += '<button class="primary" id="btnAddAll"' + (readyCount === PENDING_FILES.length ? '' : ' disabled') + '>Add all ' + PENDING_FILES.length + ' file' + (PENDING_FILES.length===1?'':'s') + ' (' + readyCount + ' ready)</button>';
+  } else {
+    html += '<div id="pendingQueue"></div>';
+  }
 
   html += '<div style="margin:16px 0; border-top:1px solid var(--border);"></div>';
   html += '<div class="file-row"><label><input type="checkbox" id="addNoFile"> No new file this round for an account - just set/confirm its balance</label></div>';
@@ -510,118 +574,155 @@ function wireAddFile(){
   if (fileRefInput) fileRefInput.addEventListener('change', function(e){
     var f = e.target.files[0]; if (!f) return;
     var r = new FileReader();
-    r.onload = function(){ REF = parseReferenceCSV(r.result); };
+    r.onload = function(){
+      REF = parseReferenceCSV(r.result);
+      // Auto-fix for the exact gap this app hit 2026-11-27: if files were
+      // already added before this upload, re-check anything still
+      // unresolved against the reference data that just arrived, instead
+      // of leaving it stuck at low-confidence until Chris notices.
+      var fixed = recategorizeNeedsReview();
+      if (fixed) alert('Reference file loaded - ' + fixed + ' transaction' + (fixed===1?'':'s') + ' that were still unresolved just got auto-categorized.');
+    };
     r.readAsText(f);
   });
-
-  var fileInput = document.getElementById('addFile');
-  if (!fileInput) return; // add-file card not on screen
-
-  var detectStatus = document.getElementById('detectStatus');
-  var boaChoiceRow = document.getElementById('boaChoiceRow');
-  var boaJointBtn = document.getElementById('boaJointBtn');
-  var boaHamlyBtn = document.getElementById('boaHamlyBtn');
-  var manualOverrideRow = document.getElementById('manualOverrideRow');
-  var manualOverrideToggleWrap = document.getElementById('manualOverrideToggleWrap');
-  var manualOverrideToggle = document.getElementById('manualOverrideToggle');
-  var selAccount = document.getElementById('addAccount');
-  var balRow = document.getElementById('addBalanceRow');
-  var balLabel = document.getElementById('addBalanceLabel');
-  var balInput = document.getElementById('addBalanceInput');
-  var btnAdd = document.getElementById('btnAddFile');
-  var errBox = document.getElementById('addFileError');
-
-  var currentText = null;     // the selected file's text, read once
-  var resolvedAccount = null; // the account we'll actually use on Add
-  var pendingParsed = null;   // set when a manual balance confirmation is still needed
-
-  function showError(msg){ errBox.textContent = msg; errBox.style.display = 'block'; }
-  function clearError(){ errBox.style.display = 'none'; errBox.textContent = ''; }
-  function showDetect(msg){ detectStatus.textContent = msg; detectStatus.style.display = 'block'; }
-  function setResolved(account){
-    resolvedAccount = account;
-    selAccount.value = account || '';
-    btnAdd.disabled = !account;
-  }
-  function resetDetection(){
-    pendingParsed = null; clearError();
-    detectStatus.style.display = 'none';
-    boaChoiceRow.style.display = 'none';
-    manualOverrideRow.style.display = 'none';
-    manualOverrideToggleWrap.style.display = 'none';
-    balRow.style.display = 'none';
-    setResolved(null);
-  }
-
-  fileInput.addEventListener('change', function(){
-    resetDetection();
-    var f = fileInput.files[0];
-    if (!f) return;
-    var filename = f.name;
-    var reader = new FileReader();
-    reader.onload = function(){
-      currentText = reader.result;
-      var type = sniffFileType(currentText);
-      if (!type){
-        showDetect('Could not tell which bank this is from the file - choose the account below.');
-        manualOverrideRow.style.display = 'block';
-        return;
-      }
-      if (type === 'delta'){
-        var deltaAcct = resolveDeltaAccount(currentText);
-        if (deltaAcct){ showDetect('Detected: ' + accountInfo(deltaAcct).label); manualOverrideToggleWrap.style.display = 'block'; setResolved(deltaAcct); }
-        else { showDetect('Detected a Delta file, but not which account - choose it below.'); manualOverrideRow.style.display = 'block'; }
-      } else if (type === 'ameris'){
-        var amerisAcct = resolveAmerisAccount(filename);
-        if (amerisAcct){ showDetect('Detected: ' + accountInfo(amerisAcct).label); manualOverrideToggleWrap.style.display = 'block'; setResolved(amerisAcct); }
-        else { showDetect('Detected an Ameris file, but not which account from the filename - choose it below.'); manualOverrideRow.style.display = 'block'; }
-      } else { // boa - no identifying signal in the file at all, has to ask
-        showDetect('Detected a BoA file - which account?');
-        boaChoiceRow.style.display = 'block';
-      }
-    };
-    reader.readAsText(f);
+  var btnRecheck = document.getElementById('btnRecheckRef');
+  if (btnRecheck) btnRecheck.addEventListener('click', function(){
+    var fixed = recategorizeNeedsReview();
+    alert(fixed ? (fixed + ' transaction' + (fixed===1?'':'s') + ' auto-categorized.') : 'No change - nothing still unresolved matched the reference file.');
   });
 
-  boaJointBtn.addEventListener('click', function(){ setResolved('boa joint'); manualOverrideToggleWrap.style.display = 'block'; });
-  boaHamlyBtn.addEventListener('click', function(){ setResolved('boa hamly'); manualOverrideToggleWrap.style.display = 'block'; });
-  manualOverrideToggle.addEventListener('click', function(){
-    manualOverrideRow.style.display = (manualOverrideRow.style.display === 'block') ? 'none' : 'block';
-  });
-  selAccount.addEventListener('change', function(){ if (selAccount.value) setResolved(selAccount.value); });
-  balInput.addEventListener('input', clearError);
+  var filesInput = document.getElementById('addFiles');
+  if (!filesInput) return; // add-file card not on screen
 
-  btnAdd.addEventListener('click', function(){
-    var info = accountInfo(resolvedAccount);
-    if (!info || !currentText) return;
-    clearError();
-
-    function finish(parsed){
-      if (info.type === 'ameris' || parsed.balanceNeedsConfirmation){
-        var typed = parseFloat(balInput.value);
-        if (isNaN(typed)){
-          pendingParsed = parsed;
-          balRow.style.display = 'block';
-          balLabel.textContent = info.type === 'ameris'
-            ? 'Current balance (Ameris exports have no balance column - type it in)'
-            : 'This account has pending transactions - BoA’s own ending balance ($' + parsed.balance.toFixed(2) + ') may not match reality. Type the confirmed current balance:';
-          showError('Enter the confirmed balance above, then click "Add this account" again.');
-          return;
+  // Reads every selected file, sniffs type + resolves account where
+  // possible, parses immediately (so a BoA file's pendingSkipped/
+  // balanceNeedsConfirmation is known right away even before Chris picks
+  // Joint vs Hamly), and appends each as a row in PENDING_FILES. Nothing
+  // is merged into STATE.pull until "Add all" - see that handler below.
+  filesInput.addEventListener('change', function(){
+    var files = Array.prototype.slice.call(filesInput.files);
+    if (!files.length) return;
+    Promise.all(files.map(function(f){
+      return new Promise(function(resolve){
+        var r = new FileReader();
+        r.onload = function(){ resolve({ filename: f.name, text: r.result }); };
+        r.onerror = function(){ resolve({ filename: f.name, text: null }); };
+        r.readAsText(f);
+      });
+    })).then(function(results){
+      results.forEach(function(res){
+        var pf = { id: uid('pf'), filename: res.filename, text: res.text, type: null, account: null, needsBalance: false, balanceReason: '', balanceValue: '', fileBalance: null, parsed: null, error: '', detectMsg: '' };
+        if (res.text === null){ pf.error = 'Could not read this file.'; PENDING_FILES.push(pf); return; }
+        var type = sniffFileType(res.text);
+        pf.type = type;
+        if (!type){
+          pf.detectMsg = 'Could not tell which bank this is - choose the account below.';
+          PENDING_FILES.push(pf); return;
         }
-        mergeAccountData(info.value, parsed.transactions, { account: info.value, balance: typed, source: 'manual-confirmed' });
-      } else {
-        mergeAccountData(info.value, parsed.transactions, { account: info.value, balance: parsed.balance, source: 'file' });
+        try {
+          if (type === 'delta'){
+            var deltaAcct = resolveDeltaAccount(res.text);
+            pf.parsed = parseDeltaFile(res.text, deltaAcct || '');
+            if (deltaAcct){ pf.account = deltaAcct; pf.detectMsg = 'Detected: ' + accountInfo(deltaAcct).label; }
+            else pf.detectMsg = 'Detected a Delta file, but not which account - choose it below.';
+          } else if (type === 'ameris'){
+            var amerisAcct = resolveAmerisAccount(res.filename);
+            pf.parsed = parseAmerisFile(res.text, amerisAcct || '');
+            pf.needsBalance = true; pf.balanceReason = 'ameris';
+            if (amerisAcct){ pf.account = amerisAcct; pf.detectMsg = 'Detected: ' + accountInfo(amerisAcct).label; }
+            else pf.detectMsg = 'Detected an Ameris file, but not which account from the filename - choose it below.';
+          } else { // boa - no identifying signal in the file at all, has to ask
+            pf.parsed = parseBoAFile(res.text, '');
+            pf.detectMsg = 'Detected a BoA file - which account?';
+            if (pf.parsed.balanceNeedsConfirmation){ pf.needsBalance = true; pf.balanceReason = 'boa-pending'; pf.fileBalance = pf.parsed.balance; }
+          }
+        } catch (e){
+          pf.error = 'Could not parse this file: ' + e.message;
+        }
+        PENDING_FILES.push(pf);
+      });
+      filesInput.value = ''; // lets the same filenames be re-picked later if needed
+      render();
+    });
+  });
+
+  var queueDiv = document.getElementById('pendingQueue');
+  if (queueDiv){
+    queueDiv.addEventListener('click', function(e){
+      var boaBtn = e.target.closest('.pf-boa');
+      if (boaBtn){
+        var pf1 = PENDING_FILES.find(function(x){ return x.id === boaBtn.dataset.pf; });
+        if (pf1) pf1.account = boaBtn.dataset.acct;
+        render(); return;
       }
-    }
+      var changeBtn = e.target.closest('.pf-change');
+      if (changeBtn){
+        var pf2 = PENDING_FILES.find(function(x){ return x.id === changeBtn.dataset.pf; });
+        if (pf2) pf2.account = null;
+        render(); return;
+      }
+      var removeBtn = e.target.closest('.pf-remove');
+      if (removeBtn){
+        PENDING_FILES = PENDING_FILES.filter(function(x){ return x.id !== removeBtn.dataset.pf; });
+        render(); return;
+      }
+    });
+    queueDiv.addEventListener('change', function(e){
+      if (!e.target.classList.contains('pf-manual-account')) return;
+      var pf3 = PENDING_FILES.find(function(x){ return x.id === e.target.dataset.pf; });
+      if (!pf3 || !e.target.value) return;
+      pf3.account = e.target.value;
+      if (!pf3.parsed){
+        // Type was never detected for this file - now that Chris has
+        // picked an account (which implies a type), parse it for real.
+        var info3 = accountInfo(pf3.account);
+        try {
+          var parser3 = info3.type === 'boa' ? parseBoAFile : info3.type === 'delta' ? parseDeltaFile : parseAmerisFile;
+          pf3.parsed = parser3(pf3.text, pf3.account);
+          pf3.type = info3.type;
+          if (info3.type === 'ameris'){ pf3.needsBalance = true; pf3.balanceReason = 'ameris'; }
+          else if (info3.type === 'boa' && pf3.parsed.balanceNeedsConfirmation){ pf3.needsBalance = true; pf3.balanceReason = 'boa-pending'; pf3.fileBalance = pf3.parsed.balance; }
+        } catch (e2){
+          pf3.error = 'Could not parse this file as ' + info3.label + ': ' + e2.message;
+          pf3.account = null;
+        }
+      }
+      render();
+    });
+    // Typing a balance must NOT trigger a full render() - that would
+    // rebuild the input mid-keystroke and drop focus. Update the one
+    // button that needs to know instead.
+    queueDiv.addEventListener('input', function(e){
+      if (!e.target.classList.contains('pf-balance')) return;
+      var pf4 = PENDING_FILES.find(function(x){ return x.id === e.target.dataset.pf; });
+      if (pf4) pf4.balanceValue = e.target.value;
+      var btn = document.getElementById('btnAddAll');
+      if (btn){
+        var ready = PENDING_FILES.filter(pendingFileReady).length;
+        btn.disabled = !(PENDING_FILES.length > 0 && ready === PENDING_FILES.length);
+        btn.textContent = 'Add all ' + PENDING_FILES.length + ' file' + (PENDING_FILES.length===1?'':'s') + ' (' + ready + ' ready)';
+      }
+    });
+  }
 
-    if (pendingParsed){ finish(pendingParsed); return; }
-
-    try {
-      var parser = info.type === 'boa' ? parseBoAFile : info.type === 'delta' ? parseDeltaFile : parseAmerisFile;
-      finish(parser(currentText, info.value));
-    } catch (e){
-      showError('Could not parse this file: ' + e.message);
+  var btnAddAll = document.getElementById('btnAddAll');
+  if (btnAddAll) btnAddAll.addEventListener('click', function(){
+    var qErr = document.getElementById('queueError');
+    var notReady = PENDING_FILES.filter(function(pf){ return !pendingFileReady(pf); });
+    if (notReady.length){
+      qErr.textContent = notReady.length + ' file' + (notReady.length===1?'':'s') + ' still need an answer before adding.';
+      qErr.style.display = 'block';
+      return;
     }
+    qErr.style.display = 'none';
+    PENDING_FILES.forEach(function(pf){
+      pf.parsed.transactions.forEach(function(t){ t.account = pf.account; });
+      var balance = pf.needsBalance ? parseFloat(pf.balanceValue) : pf.parsed.balance;
+      var source = pf.needsBalance ? 'manual-confirmed' : 'file';
+      mergeAccountDataCore(pf.account, pf.parsed.transactions, { account: pf.account, balance: balance, source: source });
+    });
+    PENDING_FILES = [];
+    saveLocal(); render(); if (typeof FB!=='undefined') FB.scheduleWrite();
   });
 
   // --- "no new file this round" path - inherently manual, there's no file to sniff ---
