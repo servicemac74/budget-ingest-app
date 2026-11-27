@@ -398,7 +398,13 @@ function render(){
 
   main.innerHTML = html;
   footer.style.display = 'flex';
-  document.getElementById('btnReady').disabled = (needsReview.length > 0);
+  // Never hard-block "Mark ready" on unresolved review items (added
+  // 2026-11-27, Chris: on a day with a long transaction list, he'd rather
+  // categorize the obvious ones and finish the rest directly in the Excel
+  // handoff than click through every remaining row here first). The click
+  // handler below confirms and explains what happens to what's left,
+  // instead of silently disabling the button.
+  document.getElementById('btnReady').disabled = false;
   wireAddFile();
   wireReview();
 }
@@ -645,6 +651,13 @@ document.getElementById('btnReset').addEventListener('click', function(){
 });
 document.getElementById('btnReady').addEventListener('click', function(){
   if (!STATE.pull) return;
+  var stillNeedsReview = STATE.pull.transactions.filter(function(t){ return !t.resolved && !t.flaggedForClaude; });
+  if (stillNeedsReview.length){
+    var msg = stillNeedsReview.length + ' transaction' + (stillNeedsReview.length===1?'':'s') +
+      ' still need' + (stillNeedsReview.length===1?'s':'') + ' review. Mark ready anyway? ' +
+      'They’ll go in as "low-confidence" - finish categorizing them directly in the Excel handoff instead.';
+    if (!confirm(msg)) return;
+  }
   STATE.pull.status = 'ready';
   saveLocal(); render(); if (typeof FB!=='undefined') FB.scheduleWrite();
   alert('Marked ready. Tell a Claude Code session to build the next handoff - it will read this pull from Firebase.');

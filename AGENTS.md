@@ -62,11 +62,12 @@ to find it.
 ## Workflow
 
 - **Discuss → edit → test → push.** Same pattern as `ignite-trip-app`.
-- No `gh` CLI on the machine this was built on - publishing a new repo or
-  enabling Pages needs a human at the GitHub Desktop / github.com GUI (see
-  README's "One-time setup still needed"). Routine pushes to an already-
-  published repo work fine from a terminal (Git Credential Manager, same
-  as every other app here).
+- The `gh` CLI is installed and authenticated on this machine (as of
+  2026-11-16) - `gh repo create <name> --public --source=. --push` and
+  `gh api .../pages` cover creating a new repo and enabling Pages in one
+  step, no GitHub Desktop GUI needed anymore. Routine pushes to an
+  already-published repo work fine from a terminal either way (Git
+  Credential Manager, same as every other app here).
 - **Never commit `archive_reference_full.csv` or any real transaction/
   balance data into this repo.** This repo is (or will be) public. The app
   is designed around Chris uploading the reference file fresh each
@@ -80,6 +81,12 @@ to find it.
 - The bill-tracker dashboard (`missionbudget01`) - a different app, same
   Firebase project, different path. Don't assume code here applies there
   or vice versa without checking.
-- Building the actual "known transactions" dedup ledger, or wiring Claude's
-  build scripts to read from this app's Firebase output - both logged as
-  next steps in `AUTOMATION_ROADMAP.md`, not done yet.
+- Building the actual "known transactions" dedup ledger - still not
+  built, still a `_budget_ingest_analysis/AUTOMATION_ROADMAP.md` design
+  discussion if it's ever needed (see invariant 9 above).
+- **Wiring Claude's build scripts to read from this app's Firebase
+  output is built, but on the other side of the fence** -
+  `_budget_ingest_analysis/read_ingest_pull.js` and
+  `reconcile_balances.js` (built 2026-11-16), not anything in this repo.
+  Both are unit-tested but haven't yet been exercised inside a real
+  `handoff_vNN` build, since no real pull has gone through this app yet.

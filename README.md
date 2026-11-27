@@ -31,8 +31,8 @@ is the app only.
   `mcdonald-budget-01` project (same one `missionbudget01`'s dashboard
   uses), under a new path, `budget/ingest/current` - no new Firebase
   project, no new security rules (`budget/` is already open read/write).
-- **Hosting is GitHub Pages**, once this repo is published (see
-  **One-time setup still needed**, below).
+- **Hosting is GitHub Pages** - published and live, see **Published,
+  live** below.
 
 ## What this app does and doesn't do
 
