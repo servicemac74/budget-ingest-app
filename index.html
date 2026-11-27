@@ -325,18 +325,28 @@ function categorize(desc, serial, refByKey){
 function parseReferenceCSV(text){
   var rows = parseCSVRows(text);
   var headers = rows[0];
-  var refByKey = new Map(), subSet = new Set();
+  var refByKey = new Map(), subSet = new Set(), metaBySub = new Map();
   for (var i=1;i<rows.length;i++){
     var r = rows[i]; if (!r[0] && r.length<2) continue;
     var o = {}; for (var j=0;j<headers.length;j++) o[headers[j]] = r[j]!==undefined?r[j]:'';
     refByKey.set(o.key, o);
-    if (o.category_sub) subSet.add(o.category_sub.replace(/_wk\d+$/i,''));
+    if (o.category_sub){
+      var generic = o.category_sub.replace(/_wk\d+$/i,'');
+      subSet.add(generic);
+      // First row seen for this generic sub wins - used so picking a
+      // category from the dropdown (see wireReview()'s cat-select
+      // handler) can also set main/logistics/priority/schedule, not just
+      // sub. Different full-sub variants of the same generic family
+      // (e.g. food_groceries_wk1 vs _wk2) share the same priority/main in
+      // practice, so one representative row is enough.
+      if (!metaBySub.has(generic)) metaBySub.set(generic, { main:o.category_main, logistics:o.category_logistics, priority:o.priority, schedule:o.schedule });
+    }
   }
-  return { refByKey: refByKey, subs: Array.from(subSet).sort() };
+  return { refByKey: refByKey, subs: Array.from(subSet).sort(), metaBySub: metaBySub };
 }
 
 // ---------------- app state / render ----------------
-var REF = { refByKey: new Map(), subs: [] };
+var REF = { refByKey: new Map(), subs: [], metaBySub: new Map() };
 // Batch-upload staging queue (added 2026-11-27, Chris: "doing it one at a
 // time is very tedious" - dump all 6-7 raw files at once, answer whatever
 // per-file questions come up, then add them all together). Purely
@@ -539,6 +549,18 @@ function wireReview(){
     sel.addEventListener('change', function(){
       var t = findTxn(sel.dataset.id); if (!t || !sel.value) return;
       t.sub = sel.value; t.resolved = true;
+      // Also update main/logistics/priority/schedule to match the newly
+      // picked category - added 2026-11-27, after a real bug: picking a
+      // category here only ever updated `sub`, leaving whatever
+      // main/logistics/priority the ORIGINAL low-confidence auto-match had
+      // behind. Caught when 3 BoA Hamly transfers landed with
+      // sub=transfer_waiting_categorize_income but main/logistics=INCOME
+      // (stale from an "income_onepath" auto-match) - broke the Excel
+      // pipeline's TRANSFERS-exclusion logic and the dashboard's T1-vs-
+      // T2-paid validation check, since the two fields disagreed about
+      // what kind of transaction this was.
+      var meta = REF.metaBySub.get(sel.value);
+      if (meta){ t.main = meta.main; t.logistics = meta.logistics; t.priority = meta.priority; t.schedule = meta.schedule; }
       saveLocal(); render(); if (typeof FB!=='undefined') FB.scheduleWrite();
     });
   });
