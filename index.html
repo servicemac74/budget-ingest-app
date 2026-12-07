@@ -78,12 +78,22 @@ select, .freetext{font-size:14px; padding:6px 8px; border-radius:6px; border:1px
 // waiting for a Claude Code session to read it and build the next handoff)
 // -> cleared by "Start over" once Claude has consumed it.
 //
-// SCOPE NOTE (v1, 2026-11-16): this app does categorization, not dedup.
-// Cross-pull duplicate detection (the same transaction appearing in two
-// overlapping bank exports) stays with the existing Claude-side reconcile
-// scripts (dedupAndCategorize() in handoff_v26_build_writeplan.js and its
-// predecessors), which already do this correctly against the live T1 table.
-// This app only flags/removes exact duplicate ROWS within one upload.
+// SCOPE NOTE (v1, 2026-11-16; revised 2026-12-07): this app does
+// categorization; cross-pull dedup of the EXCEL-side T1 table still stays
+// with the Claude-side reconcile scripts (dedupAndCategorize() in
+// handoff_vNN_build_writeplan.js and its predecessors), which already do
+// this correctly (including fuzzy pending->posted wording drift) against
+// the live Excel T1 table - unchanged by anything below.
+// This app's own write into Firestore `transactions` (writeTransactions(),
+// on "Mark ready for Claude") now ALSO has its own, separate, simpler
+// cross-pull dedup: every transaction's id is a deterministic key derived
+// from (account, date, amount, debit/credit, description) via
+// stableTxnId() - see its comment near uid() above - instead of a random
+// string. The same real transaction re-parsed from a later, overlapping
+// bank export gets the same id, so the Firestore write overwrites the same
+// doc instead of creating a duplicate. This does NOT catch pending->posted
+// wording drift the way the Excel-side script does - that's a known,
+// accepted gap, not silently covered here too.
 //
 // VERSION HISTORY
 // v1 (2026-11-16): one combined-CSV upload per pull (Chris's bank export
@@ -107,6 +117,36 @@ var STATE = { pull: null };
 
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
 function uid(prefix){ return prefix + '-' + Math.random().toString(36).slice(2) + '-' + Date.now(); }
+// Deterministic transaction IDs (added 2026-12-07) - replaces uid('t') for
+// transactions specifically (pending-file queue IDs still use uid('pf'),
+// unaffected). Built from the transaction's own content (account, serial
+// date, amount, debit/credit direction, raw description) instead of a
+// random string, so the SAME real bank transaction parsed again in a later,
+// overlapping pull produces the SAME Firestore doc ID - writeTransactions()'s
+// batch.set(..., {merge:true}) then naturally overwrites that one doc
+// instead of creating a duplicate. keyCounts (one Map per file parse) gives
+// a stable 2nd/3rd/... suffix when two genuinely distinct real transactions
+// share an identical key (same account/day/amount/exact description text) -
+// both pulls iterate the bank's own export in the same chronological order,
+// so the Nth occurrence of a key lines up across pulls the same way.
+// Known, accepted limitation (not solved here): this only catches a LITERAL
+// repeat of the same row. It does not catch the pending->posted wording
+// drift the Excel-side dedupAndCategorize() already handles with fuzzy
+// token-overlap matching - a transaction that posts with different wording
+// than its pending version can still land as a second doc.
+function hashStr(s){ var h=5381; for (var i=0;i<s.length;i++){ h=((h*33)^s.charCodeAt(i))>>>0; } return h.toString(36); }
+function txnBaseKey(account, serial, amount, isDebit, desc){
+  var acct = String(account||'').toLowerCase().replace(/[^a-z0-9]+/g,'');
+  var amtKey = Math.round(amount*100);
+  var descKey = hashStr(String(desc||'').trim().toLowerCase().replace(/\s+/g,' '));
+  return acct+'-'+serial+'-'+(isDebit?'d':'c')+amtKey+'-'+descKey;
+}
+function stableTxnId(keyCounts, account, serial, amount, isDebit, desc){
+  var base = txnBaseKey(account, serial, amount, isDebit, desc);
+  var n = keyCounts.get(base) || 0;
+  keyCounts.set(base, n+1);
+  return 't-' + base + (n>0 ? '-'+n : '');
+}
 
 // ---------------- CSV / date helpers (ported from the Excel reconciliation pipeline) ----------------
 function parseCSVRows(text){
@@ -159,7 +199,7 @@ function parseBoAFile(text, account){
   var balance = null;
   for (var i=0;i<rows.length;i++){ if (/^Ending balance as of/i.test(String(rows[i][0]||''))){ balance = parseFloat(String(rows[i][2]).replace(/,/g,'')); break; } }
   var hdr=-1; for (var h=0;h<rows.length;h++){ if (rows[h][0]==='Date' && rows[h][1]==='Description'){ hdr=h; break; } }
-  var transactions=[], pendingSkipped=[];
+  var transactions=[], pendingSkipped=[], keyCounts=new Map();
   for (var r=hdr+1; r<rows.length; r++){
     var row=rows[r]; var dateField=String(row[0]||'').trim();
     if (!dateField) continue;
@@ -171,7 +211,8 @@ function parseBoAFile(text, account){
     if (/^Beginning balance as of/i.test(String(desc||''))) continue;
     var amt = parseFloat(String(row[2]).replace(/,/g,''));
     if (isNaN(amt) || amt===0) continue;
-    transactions.push({ id: uid('t'), dateStr: dateField, serial: toSerial(dateField), description: desc, amount: Math.abs(amt), isDebit: amt<0, account: account });
+    var serialBoA = toSerial(dateField);
+    transactions.push({ id: stableTxnId(keyCounts, account, serialBoA, Math.abs(amt), amt<0, desc), dateStr: dateField, serial: serialBoA, description: desc, amount: Math.abs(amt), isDebit: amt<0, account: account });
   }
   if (balance===null) throw new Error('No "Ending balance as of" line found in this BoA file.');
   // balanceNeedsConfirmation: BoA's "Ending balance" line does not net out
@@ -185,7 +226,7 @@ function parseDeltaFile(text, account){
   var rows = parseCSVRows(text);
   var hdr=-1; for (var h=0;h<rows.length;h++){ if (rows[h][0]==='Transaction Number' && rows[h][1]==='Date'){ hdr=h; break; } }
   if (hdr===-1) throw new Error('Delta header row ("Transaction Number,Date,...") not found in this file.');
-  var transactions=[], balance=null, balanceSerial=-1;
+  var transactions=[], balance=null, balanceSerial=-1, keyCounts=new Map();
   for (var r=hdr+1; r<rows.length; r++){
     var row=rows[r]; var dateField=String(row[1]||'').trim();
     if (!dateField || !isValidDateStr(dateField)) continue;
@@ -197,7 +238,7 @@ function parseDeltaFile(text, account){
     var serial = toSerial(dateField);
     if (!isNaN(bal) && serial!==null && serial>balanceSerial){ balance=bal; balanceSerial=serial; }
     if (isNaN(amt) || amt===0) continue;
-    transactions.push({ id: uid('t'), dateStr: dateField, serial: serial, description: desc, amount: Math.abs(amt), isDebit: amt<0, account: account });
+    transactions.push({ id: stableTxnId(keyCounts, account, serial, Math.abs(amt), amt<0, desc), dateStr: dateField, serial: serial, description: desc, amount: Math.abs(amt), isDebit: amt<0, account: account });
   }
   if (balance===null) throw new Error('No balance column found in this Delta file.');
   return { transactions: transactions, balance: balance };
@@ -206,7 +247,7 @@ function parseAmerisFile(text, account){
   var rows = parseCSVRows(text);
   var hdr=-1; for (var h=0;h<rows.length;h++){ if (rows[h][0]==='Date' && rows[h][2]==='Transaction Type'){ hdr=h; break; } }
   if (hdr===-1) throw new Error('Ameris header row ("Date,Check#,Transaction Type,...") not found in this file.');
-  var transactions=[];
+  var transactions=[], keyCounts=new Map();
   for (var r=hdr+1; r<rows.length; r++){
     var row=rows[r]; var dateField=String(row[0]||'').trim();
     if (!dateField || !isValidDateStr(dateField)) continue;
@@ -214,7 +255,8 @@ function parseAmerisFile(text, account){
     var debit=parseMoney(row[4]), credit=parseMoney(row[5]);
     var amt = (!isNaN(debit) && debit!==0) ? -Math.abs(debit) : ((!isNaN(credit) && credit!==0) ? Math.abs(credit) : NaN);
     if (isNaN(amt)) continue;
-    transactions.push({ id: uid('t'), dateStr: dateField, serial: toSerial(dateField), description: desc, amount: Math.abs(amt), isDebit: amt<0, account: account });
+    var serialAmeris = toSerial(dateField);
+    transactions.push({ id: stableTxnId(keyCounts, account, serialAmeris, Math.abs(amt), amt<0, desc), dateStr: dateField, serial: serialAmeris, description: desc, amount: Math.abs(amt), isDebit: amt<0, account: account });
   }
   // Ameris exports never carry a balance column at all. The Node-side
   // convention (a Claude session prepends "BALANCE,<amount>" read off a
