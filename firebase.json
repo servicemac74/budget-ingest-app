@@ -1,0 +1,20 @@
+{
+  "firestore": {
+    "database": "(default)",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "hosting": {
+    "public": ".",
+    "site": "budget-ingest-app",
+    "ignore": [
+      "firebase.json",
+      ".firebaserc",
+      "**/.*",
+      "AGENTS.md",
+      "README.md",
+      "firestore.rules",
+      "firestore.indexes.json"
+    ]
+  }
+}

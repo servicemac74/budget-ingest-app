@@ -598,6 +598,11 @@ function wireAddFile(){
     var r = new FileReader();
     r.onload = function(){
       REF = parseReferenceCSV(r.result);
+      // Persist the just-loaded rulebook to Firestore (added 2026-12-06) -
+      // the next session's page load pulls this back in automatically (see
+      // FS.loadCategoryReference), so this CSV upload no longer has to
+      // happen every session once the rulebook is up to date here once.
+      if (typeof FS!=='undefined') FS.saveCategoryReference(REF.refByKey);
       // Auto-fix for the exact gap this app hit 2026-11-27: if files were
       // already added before this upload, re-check anything still
       // unresolved against the reference data that just arrived, instead
@@ -783,6 +788,11 @@ document.getElementById('btnReady').addEventListener('click', function(){
   }
   STATE.pull.status = 'ready';
   saveLocal(); render(); if (typeof FB!=='undefined') FB.scheduleWrite();
+  // Firestore T1 port (added 2026-12-06) - additive, alongside the RTDB
+  // write above, not instead of it. A Claude Code session still reads
+  // budget/ingest/current (RTDB) to build the handoff; this collection
+  // exists so the data is reviewable/queryable directly, per the design doc.
+  if (typeof FS!=='undefined') FS.writeTransactions(STATE.pull.transactions);
   alert('Marked ready. Tell a Claude Code session to build the next handoff - it will read this pull from Firebase.');
 });
 
@@ -807,16 +817,20 @@ function showStaleBlock(){
   o.innerHTML = '<div class="stale-block-card">This app is out of date - someone else has already saved a newer version. Reload to keep working safely (nothing already saved will be lost).<br><button onclick="hardReload()">Reload</button></div>';
   document.body.appendChild(o);
 }
+// Shared by both the RTDB module (FB, below) and the Firestore module (FS,
+// further down) - same mcdonald-budget-01 project, two database
+// technologies, one firebase.initializeApp() call between them (each
+// module checks firebase.apps.length before calling it).
+var FIREBASE_CONFIG = {
+  apiKey:            "AIzaSyBT_eGObW-c9tBTpLqPovvSoN-Ieo-jGe8",
+  authDomain:        "mcdonald-budget-01.firebaseapp.com",
+  projectId:         "mcdonald-budget-01",
+  storageBucket:     "mcdonald-budget-01.firebasestorage.app",
+  messagingSenderId: "472291576800",
+  appId:             "1:472291576800:web:722f5e004b5e2ef5b83985",
+  databaseURL:       "https://mcdonald-budget-01-default-rtdb.firebaseio.com"
+};
 var FB = (function(){
-  var _config = {
-    apiKey:            "AIzaSyBT_eGObW-c9tBTpLqPovvSoN-Ieo-jGe8",
-    authDomain:        "mcdonald-budget-01.firebaseapp.com",
-    projectId:         "mcdonald-budget-01",
-    storageBucket:     "mcdonald-budget-01.firebasestorage.app",
-    messagingSenderId: "472291576800",
-    appId:             "1:472291576800:web:722f5e004b5e2ef5b83985",
-    databaseURL:       "https://mcdonald-budget-01-default-rtdb.firebaseio.com"
-  };
   var _db=null, _ref=null, _writeTimer=null, _lastSavedAt=null, _initialized=false, _listenerOn=false;
   function _setStatus(state,label){ var b=document.getElementById('syncBadge'), l=document.getElementById('syncLabel'); if(b) b.setAttribute('data-state',state); if(l) l.textContent=label||state; }
   function _fbArr(val){
@@ -842,7 +856,7 @@ var FB = (function(){
   function init(){
     try{
       if (typeof firebase==='undefined' || !firebase.app){ _setStatus('offline','offline'); return; }
-      var app = firebase.apps.length ? firebase.app() : firebase.initializeApp(_config);
+      var app = firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG);
       _db = firebase.database(app);
       _ref = _db.ref('budget/ingest/current');
       _initialized = true; _setStatus('syncing','loading...');
@@ -872,6 +886,131 @@ var FB = (function(){
   return { scheduleWrite: scheduleWrite };
 })();
 
+// ============================================================================
+// FIRESTORE MODULE - added 2026-12-06, first build of the design in
+// APP TEMPLATES/missionbudget01/DESIGN - Firestore schema proposal for
+// T1-T2-T3 budget system - 26.12.06.md. Same mcdonald-budget-01 project as
+// the RTDB module above (shared FIREBASE_CONFIG), new database technology,
+// two new collections:
+//   - categoryReference/{key} - the merchant-lookup rulebook
+//     (archive_reference_full.csv), ported so it's no longer a file Chris
+//     re-uploads every session (the "loosey goosey file" problem, design
+//     doc Update #4). Loaded into REF on startup; written back whenever
+//     the CSV is (re)loaded, so the one source of truth becomes whichever
+//     was most recently uploaded, persisted for every future session.
+//   - transactions/{txnId} - the T1 port. Written once a pull is marked
+//     ready, one doc per transaction, 1:1 field names from the design
+//     doc's "replaces T1" section. This is additive, alongside (not
+//     instead of) the existing budget/ingest/current RTDB write above - a
+//     Claude Code session still reads RTDB for the handoff build; this
+//     collection exists so the data can be reviewed/queried directly,
+//     which is the whole reason Chris asked for a real database.
+//   - budgetLines (T2) / budgetBaseline (T3) are reserved in
+//     firestore.rules but NOT written here - those are populated by the
+//     Excel-side reconciliation build script (handoff_v30_build_writeplan.js
+//     and friends), not this ingest app. Porting that script is separate,
+//     deliberately out of scope for this pass - see PROJECT_STATUS.md.
+// Failures here are always non-fatal (caught and swallowed) - this module
+// is a enhancement layered on top of the existing RTDB+CSV flow, never a
+// replacement for it; if Firestore is slow or unreachable, the app behaves
+// exactly as it did before this module existed.
+// ============================================================================
+var FS = (function(){
+  var _fsDb = null, _initialized = false;
+  function init(){
+    try {
+      if (typeof firebase==='undefined' || !firebase.app || !firebase.firestore) return;
+      var app = firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG);
+      _fsDb = firebase.firestore(app);
+      _initialized = true;
+      loadCategoryReference();
+    } catch(e) { /* categorization still works from CSV upload + RTDB, same as before this module existed */ }
+  }
+  // Merges Firestore's persisted rulebook onto REF rather than replacing it,
+  // so a CSV uploaded earlier in this same session (before this async load
+  // resolves) is never clobbered. Re-runs recategorizeNeedsReview() after
+  // merging - same fix-up already relied on when the CSV arrives late
+  // (see wireAddFile's fileRef handler) - so anything still sitting in
+  // "needs your review" gets a second chance the moment this data lands.
+  function loadCategoryReference(){
+    if (!_initialized) return;
+    _fsDb.collection('categoryReference').get().then(function(snap){
+      if (snap.empty) return; // nothing persisted yet - CSV upload remains the way to seed it the first time
+      snap.forEach(function(doc){
+        var o = doc.data();
+        REF.refByKey.set(doc.id, o);
+        if (o.category_sub){
+          var generic = o.category_sub.replace(/_wk\d+$/i,'');
+          if (REF.subs.indexOf(generic)===-1) REF.subs.push(generic);
+          if (!REF.metaBySub.has(generic)) REF.metaBySub.set(generic, { main:o.category_main, logistics:o.category_logistics, priority:o.priority, schedule:o.schedule });
+        }
+      });
+      REF.subs.sort();
+      recategorizeNeedsReview();
+    }).catch(function(){ /* CSV upload remains the fallback - matches today's behavior exactly */ });
+  }
+  // Called whenever the reference CSV is (re)loaded (see wireAddFile). Firestore
+  // batches cap at 500 writes - archive_reference_full.csv is a few hundred
+  // rows today, chunked defensively in case it grows past that.
+  function saveCategoryReference(refByKey){
+    if (!_initialized || !refByKey || !refByKey.size) return;
+    var entries = Array.from(refByKey.entries()).filter(function(e){ return e[0]; });
+    var CHUNK = 450;
+    for (var i=0;i<entries.length;i+=CHUNK){
+      var batch = _fsDb.batch();
+      entries.slice(i,i+CHUNK).forEach(function(entry){
+        batch.set(_fsDb.collection('categoryReference').doc(entry[0]), entry[1], { merge:true });
+      });
+      batch.commit().catch(function(){ /* non-fatal - categorization still works from the in-memory REF this session */ });
+    }
+  }
+  // Called when a pull is marked ready (see btnReady). One doc per
+  // transaction, field names/semantics from the design doc's "replaces T1"
+  // section. date/year are derived from the transaction's own serial, never
+  // baked in separately, per the design's "never bake a year into a value"
+  // rule. Known limitation, accepted as low-stakes for a personal tool:
+  // createdAt is re-stamped (serverTimestamp + merge) on every write, so
+  // re-clicking "Mark ready" within the same pull refreshes it rather than
+  // preserving the original - avoids an extra read-before-write per
+  // transaction for something that in practice fires once per pull.
+  function writeTransactions(txns){
+    if (!_initialized || !txns || !txns.length) return;
+    var CHUNK = 450;
+    for (var i=0;i<txns.length;i+=CHUNK){
+      var batch = _fsDb.batch();
+      txns.slice(i,i+CHUNK).forEach(function(t){
+        var dateObj = t.serial!=null ? new Date(isoFromSerial(t.serial) + 'T00:00:00Z') : null;
+        var doc = {
+          sub: t.sub || '',
+          origDescription: t.description || '',
+          description: t.description || '',
+          debit: t.isDebit ? t.amount : 0,
+          credit: t.isDebit ? 0 : t.amount,
+          account: t.account || '',
+          date: dateObj ? firebase.firestore.Timestamp.fromDate(dateObj) : null,
+          priority: t.priority || '',
+          main: t.main || '',
+          logistics: t.logistics || '',
+          schedule: t.schedule || '',
+          week: t.serial!=null ? weekOf(t.serial) : '',
+          year: dateObj ? dateObj.getUTCFullYear() : null,
+          sourceRef: 'ingest-app',
+          confidence: t.confidence || '',
+          resolved: !!t.resolved,
+          flaggedForClaude: !!t.flaggedForClaude,
+          claudeNote: t.claudeNote || '',
+          createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+          updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+        };
+        batch.set(_fsDb.collection('transactions').doc(t.id), doc, { merge:true });
+      });
+      batch.commit().catch(function(){ /* non-fatal - budget/ingest/current (RTDB) is still what a Claude Code session reads to build the handoff */ });
+    }
+  }
+  if (document.readyState==='loading') document.addEventListener('DOMContentLoaded', init); else setTimeout(init,100);
+  return { saveCategoryReference: saveCategoryReference, writeTransactions: writeTransactions };
+})();
+
 // ---------------- update-check banner (same pattern as the dashboard/ignite apps) ----------------
 (function(){
   var CHECK_INTERVAL_MS = 5*60*1000; var _knownTag = null;
@@ -899,5 +1038,6 @@ render();
 </script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
 </body>
 </html>

@@ -58,6 +58,23 @@ to find it.
    If duplicate-across-pulls ever becomes a real problem, that's a
    `_budget_ingest_analysis/AUTOMATION_ROADMAP.md` design discussion
    (a "known transactions" ledger, most likely), not a quick patch here.
+10. **The `FS` (Firestore) module, added 2026-12-06, is additive - never
+    make it required.** Every call site checks `typeof FS!=='undefined'`
+    first, and every Firestore call inside the module is wrapped so a
+    failure is swallowed, never thrown. The app must keep working (RTDB +
+    CSV upload, exactly as before this module existed) if Firestore is
+    slow, unreachable, or its SDK script fails to load. See README's
+    "Firestore collections" section for what each function does.
+11. **`FIREBASE_CONFIG` is shared between `FB` (RTDB) and `FS`
+    (Firestore).** Don't fork a second copy of the config object - both
+    modules call `firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG)`
+    so only one `initializeApp()` call ever actually runs, whichever
+    module's `init()` happens to run first.
+12. **`budgetLines`/`budgetBaseline` are reserved in `firestore.rules` but
+    this app does not write to them.** Don't add that here without reading
+    `PROJECT_STATUS.md`'s 2026-12-06 entry first - those collections are
+    meant to be populated by the Excel-side reconciliation build script,
+    a decision made deliberately, not an oversight.
 
 ## Workflow
 
@@ -73,6 +90,20 @@ to find it.
   is designed around Chris uploading the reference file fresh each
   session specifically so it never needs to live here - don't "simplify"
   that by bundling a copy in, even temporarily.
+
+## Hosting (see README.md's "Published, live" for the full history)
+
+As of 2026-12-06 this app is hosted at both `budget-ingest-app.web.app`
+(Firebase Hosting, a second site within the shared `mcdonald-budget-01`
+project, now the official platform - `firebase deploy --only hosting
+--project mcdonald-budget-01` after any code change) and
+`servicemac74.github.io/budget-ingest-app` (GitHub Pages, kept live at
+Chris's request during the migration, auto-redeploys from `git push`).
+The AGENTS.md/README.md pair from before this change is archived
+unchanged, in this same folder, at
+`AGENTS.archived-pre-firebase-hosting-2026-12-06.md` /
+`README.archived-pre-firebase-hosting-2026-12-06.md` - don't follow it
+for hosting; it describes a phase that has ended.
 
 ## What's out of scope here
 

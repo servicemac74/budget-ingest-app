@@ -1,0 +1,24 @@
+rules_version = '2';
+
+// No auth layer, same open-access convention as this app's RTDB path
+// (budget/ in Realtime Database is already open read/write - see README.md
+// "Firebase Realtime Database for sync"). Scoped to the specific
+// collections this Firestore port introduces (DESIGN - Firestore schema
+// proposal for T1-T2-T3 budget system - 26.12.06.md), not a wildcard-all
+// database rule.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /transactions/{txnId} {
+      allow read, write: if true;
+    }
+    match /categoryReference/{key} {
+      allow read, write: if true;
+    }
+    match /budgetLines/{lineId} {
+      allow read, write: if true;
+    }
+    match /budgetBaseline/{lineId} {
+      allow read, write: if true;
+    }
+  }
+}

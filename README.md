@@ -35,8 +35,14 @@ is the app only.
   `mcdonald-budget-01` project (same one `missionbudget01`'s dashboard
   uses), under a new path, `budget/ingest/current` - no new Firebase
   project, no new security rules (`budget/` is already open read/write).
-- **Hosting is GitHub Pages** - published and live, see **Published,
-  live** below.
+- **Firebase Firestore, added 2026-12-06** - same `mcdonald-budget-01`
+  project, a second database technology alongside RTDB, first build of
+  `APP TEMPLATES/missionbudget01/DESIGN - Firestore schema proposal for
+  T1-T2-T3 budget system - 26.12.06.md`. See **Firestore collections**
+  below - additive, not a replacement for the RTDB staging flow above.
+- **Hosting moved from GitHub-Pages-only to GitHub Pages + Firebase
+  Hosting on 2026-12-06** - see **Published, live** below for the full
+  history and the current official deploy target.
 
 ## What this app does and doesn't do
 
@@ -149,6 +155,43 @@ no SDK needed) when asked to build the next handoff, instead of taking a
 raw CSV path. See `_budget_ingest_analysis/AUTOMATION_ROADMAP.md` for the
 full roadmap this fits into.
 
+## Firestore collections (added 2026-12-06)
+
+First build of the design in `APP TEMPLATES/missionbudget01/DESIGN -
+Firestore schema proposal for T1-T2-T3 budget system - 26.12.06.md`. Same
+`mcdonald-budget-01` project as the RTDB path above, a second database
+technology, additive - the RTDB staging flow is unchanged and still what a
+Claude Code session reads to build the handoff. Rules deployed via
+`firestore.rules` (open read/write on these specific collections, no auth
+- same posture as `budget/` in RTDB).
+
+- **`categoryReference/{key}`** - the merchant-lookup rulebook
+  (`archive_reference_full.csv`), ported so Chris no longer has to
+  re-upload that CSV every session. Loaded into `REF` on page load
+  (`FS.loadCategoryReference()`); written back whenever the CSV is
+  (re)loaded (`FS.saveCategoryReference()`), so the most recently uploaded
+  copy becomes the one every future session starts from. The CSV upload
+  still works exactly as before - this is additive, not a replacement, and
+  if Firestore is unreachable the app behaves exactly as it did before
+  this collection existed.
+- **`transactions/{txnId}`** - the T1 port. Written once per pull, when
+  "Mark ready for Claude" is clicked (`FS.writeTransactions()`), one doc
+  per transaction - `sub`, `origDescription`, `description`, `debit`,
+  `credit`, `account`, `date` (Firestore Timestamp), `priority`, `main`,
+  `logistics`, `schedule`, `week`, `year` (derived from `date`, never
+  stored separately), `sourceRef: 'ingest-app'`, `confidence`, `resolved`,
+  `flaggedForClaude`, `claudeNote`, `createdAt`/`updatedAt`. Lets the data
+  be reviewed/queried directly in Firestore - the actual reason Chris
+  asked for a real database - without changing what a Claude Code session
+  reads to build the handoff (still RTDB, above).
+- **`budgetLines` (T2) / `budgetBaseline` (T3) are reserved in
+  `firestore.rules` but NOT written anywhere yet.** Those are populated by
+  the Excel-side reconciliation build script
+  (`_budget_ingest_analysis/handoff_v30_build_writeplan.js` and its
+  predecessors - a separate repo/project, not this one), which this build
+  deliberately did not touch - see `PROJECT_STATUS.md`'s 2026-12-06 entry
+  for why.
+
 ## Known limitations (v2, 2026-11-16)
 
 - **The reference file is uploaded each session, not fetched automatically.**
@@ -211,13 +254,51 @@ full roadmap this fits into.
 
 ## Published, live
 
-Public repo: `github.com/servicemac74/budget-ingest-app`. Live at
-`https://servicemac74.github.io/budget-ingest-app/`. Published 2026-11-16
-via the GitHub CLI (`gh repo create --public --source=. --push`, then
-`gh api .../pages` to enable Pages) - `gh` is installed and authenticated
-on this machine, so a future app in this family no longer needs the
-GitHub Desktop GUI steps `TEMPLATE_PROCESS.md` describes; `gh repo create`
-covers repo creation + first push in one step, `gh api` covers Pages.
+Public repo: `github.com/servicemac74/budget-ingest-app`. Published
+2026-11-16 via the GitHub CLI (`gh repo create --public --source=. --push`,
+then `gh api .../pages` to enable Pages) - `gh` is installed and
+authenticated on this machine, so a future app in this family no longer
+needs the GitHub Desktop GUI steps `TEMPLATE_PROCESS.md` describes;
+`gh repo create` covers repo creation + first push in one step, `gh api`
+covers Pages.
+
+**Hosting history:** from publishing through 2026-12-06, this app was
+hosted exclusively on GitHub Pages at
+`https://servicemac74.github.io/budget-ingest-app/`. On 2026-12-06, as
+part of a fleet-wide move off GitHub Pages (Chris's call - one unified
+hosting system, and getting away from needing public repos just to run
+Pages), this app was also deployed to Firebase Hosting, as a second
+Hosting *site* within the shared `mcdonald-budget-01` project (this app
+has no dedicated Firebase project of its own - it reuses
+`mcdonald-budget-01`, same as the RTDB path above), at
+`https://budget-ingest-app.web.app`. Chris then asked to keep GitHub
+Pages live rather than fully cut over, so as of this writing both URLs
+serve the app in parallel.
+
+The README/AGENTS.md pair that documented the GitHub-Pages-only era is
+preserved unchanged, in this same folder, at
+`README.archived-pre-firebase-hosting-2026-12-06.md` /
+`AGENTS.archived-pre-firebase-hosting-2026-12-06.md`, for reference only.
+**This file and `AGENTS.md` are the current, official instructions** -
+don't follow the archived copies for anything hosting-related; they
+describe a phase that has ended.
+
+**Current state, going forward:**
+- **Firebase Hosting (`https://budget-ingest-app.web.app`) is the
+  official live platform.** Every code change should be deployed here:
+  `firebase deploy --only hosting --project mcdonald-budget-01` from this
+  checkout (the `site: "budget-ingest-app"` field in `firebase.json`
+  targets the right site within the shared project). Treat this as a
+  required step after any `index.html` change, not optional.
+- **GitHub Pages (`https://servicemac74.github.io/budget-ingest-app/`)
+  stays live**, at Chris's explicit instruction, kept available during
+  the migration period. It continues to auto-redeploy from `git push` to
+  `main` as a side effect of normal version control - no separate action
+  needed to keep it alive, but it is no longer the platform these
+  instructions are written around.
+- See `APP TEMPLATES/family-web-app/TEMPLATE_PROCESS.md` in the vault for
+  the dual-hosting process shared across the fleet, including the full
+  registry of every app's URLs.
 
 Verified live in a real browser (not just a local file): page loads with
 0 console errors, Firebase connects and the sync badge shows "synced."

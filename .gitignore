@@ -3,6 +3,9 @@
 Thumbs.db
 *.log
 
+# Firebase CLI's local deploy cache - regenerated per machine, never shared
+.firebase/
+
 # Never commit real financial data into this public repo - see AGENTS.md
 archive_reference_full.csv
 *.xlsx
