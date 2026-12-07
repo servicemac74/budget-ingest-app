@@ -561,6 +561,38 @@ function wireReview(){
       // what kind of transaction this was.
       var meta = REF.metaBySub.get(sel.value);
       if (meta){ t.main = meta.main; t.logistics = meta.logistics; t.priority = meta.priority; t.schedule = meta.schedule; }
+      // Feed this pick back into categoryReference so this exact merchant
+      // wording resolves with high confidence from now on, instead of
+      // landing in needs-review again on every future pull - added
+      // 2026-12-07, Chris: picking an existing category here only ever
+      // fixed this one transaction, never the underlying rule, so the same
+      // merchant kept coming back. Only runs for an EXISTING known sub
+      // (picked from the dropdown) - a brand-new typed sub is handled by
+      // the .new-sub listener below, which deliberately flags for Claude
+      // instead of writing here, since a new sub often still needs a real
+      // catalog decision (naming, main/logistics/priority) before it
+      // should become a standing reference rule.
+      // Only writes a NEW key - never overwrites an existing entry. Caught
+      // against real data before shipping: "ONLINE BANKING TRANSFER FROM"
+      // already has a reference row deliberately marked confidence:"low"
+      // (11 different historical categories, 24% consistency) so it always
+      // asks instead of auto-resolving. Writing back here unconditionally
+      // would have promoted that one pick to a high-confidence rule for
+      // every future ambiguous transfer - exactly the kind of silent
+      // over-generalization the design doc already warned against for the
+      // vacation-transaction backfill.
+      if (meta){
+        var refKey = normalizeDesc(t.description).key;
+        if (refKey && !REF.refByKey.has(refKey)){
+          var refRow = { key:refKey, occurrences:'1', distinctAssignments:'1', consistency:'1.00',
+            confidence:'high', category_main:meta.main, category_sub:sel.value, category_logistics:meta.logistics,
+            priority:meta.priority, schedule:meta.schedule, isDueDateBill:'false',
+            sampleDesc:t.description, sampleAmounts:String(t.amount||'') };
+          REF.refByKey.set(refKey, refRow);
+          if (REF.subs.indexOf(sel.value)===-1) REF.subs.push(sel.value);
+          if (typeof FS!=='undefined') FS.saveCategoryReference(new Map([[refKey, refRow]]));
+        }
+      }
       saveLocal(); render(); if (typeof FB!=='undefined') FB.scheduleWrite();
     });
   });
