@@ -485,7 +485,7 @@ function renderAddFileCard(){
   var added = (p && p.filesAdded) ? p.filesAdded : [];
   var acctOpts = ACCOUNTS.map(function(a){ return '<option value="'+a.value+'">'+esc(a.label)+'</option>'; }).join('');
   var html = '<div class="card"><h2>Add bank files</h2>';
-  html += '<div class="file-row"><label>Reference file - archive_reference_full.csv (optional, upload once - skip and everything lands in "needs your review")</label><input type="file" id="fileRef" accept=".csv"></div>';
+  html += '<div class="file-row"><label>Reference file - archive_reference_full.csv (you can skip this - the reference now auto-loads from Firestore on page open; only use this to push a newer/edited copy of the file itself)</label><input type="file" id="fileRef" accept=".csv"></div>';
   html += '<button type="button" class="ghost" id="btnRecheckRef">Re-check unresolved transactions against the reference file</button>';
 
   // Batch upload (added 2026-11-27, Chris: "doing it one at a time is very
