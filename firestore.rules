@@ -20,5 +20,14 @@ service cloud.firestore {
     match /budgetBaseline/{lineId} {
       allow read, write: if true;
     }
+    // Test-path mirrors of the above, added 2026-12-09 to verify the
+    // Excel-to-Firestore T2/T3 port before it ever touches the real
+    // budgetLines/budgetBaseline collections. Same open-access posture.
+    match /budgetLines_test/{lineId} {
+      allow read, write: if true;
+    }
+    match /budgetBaseline_test/{lineId} {
+      allow read, write: if true;
+    }
   }
 }
