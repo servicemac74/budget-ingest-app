@@ -18,8 +18,11 @@ to find it.
    UI handler.** `scheduleWrite()` debounces (300ms) so rapid edits coalesce
    into one write.
 3. **Firebase reads must go through `_fbArr()`** before being used as
-   arrays - Firebase's Realtime Database silently turns JS arrays into
-   numeric-keyed objects on write.
+   arrays. Originally a Realtime Database quirk (it silently turned JS
+   arrays into numeric-keyed objects on write) - RTDB was fully retired
+   from this app 2026-12-12, so this is now mostly a defensive no-op
+   (Firestore stores real arrays), but kept in place rather than stripped,
+   in case any data written before the migration still needs it.
 4. **The `savedAt` guard (`_lastSavedAt`) stops a device from echoing its
    own write back to itself.** Don't remove it when touching the sync
    listener.
@@ -61,13 +64,15 @@ to find it.
 10. **The `FS` (Firestore) module, added 2026-12-06, is additive - never
     make it required.** Every call site checks `typeof FS!=='undefined'`
     first, and every Firestore call inside the module is wrapped so a
-    failure is swallowed, never thrown. The app must keep working (RTDB +
-    CSV upload, exactly as before this module existed) if Firestore is
+    failure is swallowed, never thrown. The app must keep working (CSV
+    upload alone, exactly as before this module existed) if Firestore is
     slow, unreachable, or its SDK script fails to load. See README's
     "Firestore collections" section for what each function does.
-11. **`FIREBASE_CONFIG` is shared between `FB` (RTDB) and `FS`
-    (Firestore).** Don't fork a second copy of the config object - both
-    modules call `firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG)`
+11. **`FIREBASE_CONFIG` is shared between `FB` (the staged-pull sync
+    module) and `FS` (categoryReference/transactions).** Both are
+    Firestore-backed as of the 2026-12-12 RTDB retirement. Don't fork a
+    second copy of the config object - both modules call
+    `firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG)`
     so only one `initializeApp()` call ever actually runs, whichever
     module's `init()` happens to run first.
 12. **`budgetLines`/`budgetBaseline` are reserved in `firestore.rules` but

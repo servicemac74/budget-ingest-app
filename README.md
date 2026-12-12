@@ -31,15 +31,17 @@ is the app only.
   no history of past pulls kept in this app - once a pull is marked ready
   and a Claude Code session has built the next handoff from it, "Start
   over" clears it for the next one.
-- **Firebase Realtime Database for sync** - reuses the existing
-  `mcdonald-budget-01` project (same one `missionbudget01`'s dashboard
-  uses), under a new path, `budget/ingest/current` - no new Firebase
-  project, no new security rules (`budget/` is already open read/write).
-- **Firebase Firestore, added 2026-12-06** - same `mcdonald-budget-01`
-  project, a second database technology alongside RTDB, first build of
+- **Firebase Firestore for sync** - same `mcdonald-budget-01` project
+  `missionbudget01`'s dashboard uses, first built 2026-12-06 per
   `APP TEMPLATES/missionbudget01/DESIGN - Firestore schema proposal for
-  T1-T2-T3 budget system - 26.12.06.md`. See **Firestore collections**
-  below - additive, not a replacement for the RTDB staging flow above.
+  T1-T2-T3 budget system - 26.12.06.md`. The staged pull itself (the
+  working/in-progress session - see `STATE.pull` above) lives at
+  `ingestPull/current`. **Realtime Database was fully retired from this
+  app 2026-12-12**, at Chris's explicit direction - the old
+  `budget/ingest/current` RTDB path is no longer written or read anywhere
+  in this app; see **Firestore collections** below for the full current
+  set, which now includes the staged pull alongside what was already
+  additive (`categoryReference`, `transactions`).
 - **Hosting moved from GitHub-Pages-only to GitHub Pages + Firebase
   Hosting on 2026-12-06** - see **Published, live** below for the full
   history and the current official deploy target.
@@ -121,7 +123,10 @@ is the app only.
 
 ## Data contract (what this app saves to Firebase)
 
-Path: `budget/ingest/current` in `mcdonald-budget-01`.
+Path: `ingestPull/current` (Firestore) in `mcdonald-budget-01`. Migrated
+from the Realtime Database path `budget/ingest/current` 2026-12-12, at
+Chris's explicit direction - same shape below, same single-doc,
+overwritten-each-time semantics, just a different database technology.
 
 ```json
 {
@@ -151,20 +156,24 @@ exactly (`boa joint`, `boa hamly`, `delta pay from`, `delta savings`,
 renames an account.
 
 A Claude Code session reads this (plain REST GET against the open rules,
-no SDK needed) when asked to build the next handoff, instead of taking a
-raw CSV path. See `_budget_ingest_analysis/AUTOMATION_ROADMAP.md` for the
-full roadmap this fits into.
+no SDK needed - see `read_ingest_pull.js`/`fetch_ingest_pull_snapshot.js`
+in `_budget_ingest_analysis`) when asked to build the next handoff, instead
+of taking a raw CSV path. See `_budget_ingest_analysis/AUTOMATION_ROADMAP.md`
+for the full roadmap this fits into.
 
-## Firestore collections (added 2026-12-06)
+## Firestore collections
 
 First build of the design in `APP TEMPLATES/missionbudget01/DESIGN -
-Firestore schema proposal for T1-T2-T3 budget system - 26.12.06.md`. Same
-`mcdonald-budget-01` project as the RTDB path above, a second database
-technology, additive - the RTDB staging flow is unchanged and still what a
-Claude Code session reads to build the handoff. Rules deployed via
-`firestore.rules` (open read/write on these specific collections, no auth
-- same posture as `budget/` in RTDB).
+Firestore schema proposal for T1-T2-T3 budget system - 26.12.06.md`
+(`categoryReference`/`transactions`, 2026-12-06), extended 2026-12-12 to
+also carry the staged pull itself (`ingestPull`) once Realtime Database
+was fully retired from this app. Rules deployed via `firestore.rules`
+(open read/write on these specific collections, no auth).
 
+- **`ingestPull/{docId}`** - the staged pull, single doc `current` (see
+  **Data contract** above). This is the working/in-progress session data -
+  distinct from `transactions` below, which is the already-committed
+  record.
 - **`categoryReference/{key}`** - the merchant-lookup rulebook
   (`archive_reference_full.csv`), ported so Chris no longer has to
   re-upload that CSV every session. Loaded into `REF` on page load
@@ -182,8 +191,9 @@ Claude Code session reads to build the handoff. Rules deployed via
   stored separately), `sourceRef: 'ingest-app'`, `confidence`, `resolved`,
   `flaggedForClaude`, `claudeNote`, `createdAt`/`updatedAt`. Lets the data
   be reviewed/queried directly in Firestore - the actual reason Chris
-  asked for a real database - without changing what a Claude Code session
-  reads to build the handoff (still RTDB, above).
+  asked for a real database - distinct from `ingestPull` above, which is
+  the pre-commit working pull a Claude Code session reads to build the
+  handoff.
 - **`budgetLines` (T2) / `budgetBaseline` (T3) are reserved in
   `firestore.rules` but NOT written anywhere yet.** Those are populated by
   the Excel-side reconciliation build script
@@ -270,7 +280,8 @@ hosting system, and getting away from needing public repos just to run
 Pages), this app was also deployed to Firebase Hosting, as a second
 Hosting *site* within the shared `mcdonald-budget-01` project (this app
 has no dedicated Firebase project of its own - it reuses
-`mcdonald-budget-01`, same as the RTDB path above), at
+`mcdonald-budget-01`, same project `ingestPull`/`transactions`/
+`categoryReference` live in), at
 `https://budget-ingest-app.web.app`. Chris then asked to keep GitHub
 Pages live rather than fully cut over, so as of this writing both URLs
 serve the app in parallel.
