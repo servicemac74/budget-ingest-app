@@ -866,10 +866,11 @@ document.getElementById('btnReady').addEventListener('click', function(){
   }
   STATE.pull.status = 'ready';
   saveLocal(); render(); if (typeof FB!=='undefined') FB.scheduleWrite();
-  // Firestore T1 port (added 2026-12-06) - additive, alongside the RTDB
-  // write above, not instead of it. A Claude Code session still reads
-  // budget/ingest/current (RTDB) to build the handoff; this collection
-  // exists so the data is reviewable/queryable directly, per the design doc.
+  // Firestore T1 port (added 2026-12-06) - additive, alongside the
+  // ingestPull/current write above, not instead of it. A Claude Code
+  // session still reads ingestPull/current to build the handoff; this
+  // collection exists so the data is reviewable/queryable directly, per
+  // the design doc.
   if (typeof FS!=='undefined') FS.writeTransactions(STATE.pull.transactions);
   alert('Marked ready. Tell a Claude Code session to build the next handoff - it will read this pull from Firebase.');
 });
@@ -879,13 +880,17 @@ function saveLocal(){ try { localStorage.setItem('budget-ingest-v1', JSON.string
 function loadLocal(){ try { var raw = localStorage.getItem('budget-ingest-v1'); if (raw) STATE = JSON.parse(raw); } catch(e){} }
 
 // ============================================================================
-// FIREBASE SYNC MODULE - structural copy of the pattern used by every other
-// app in this family (ignite-trip-app, missionbudget01). Reuses the
-// existing mcdonald-budget-01 project under a new budget/ingest path -
-// no new Firebase project, no new rules deploy (budget/ is already open).
-// Rules carried forward, do not strip when touching this: the _fbArr()
-// array normalizer, the savedAt echo guard, the 300ms write debounce, and
-// the SCHEMA_VERSION stale-block guard.
+// FIREBASE SYNC MODULE - migrated from RTDB to Firestore 2026-12-12, at
+// Chris's explicit direction (RTDB fully retired from this app - see the
+// vault DESIGN doc's update entry for this date). New collection
+// `ingestPull`, single doc `current` - direct 1:1 port of the old
+// budget/ingest/current RTDB path, same payload shape, same mcdonald-
+// budget-01 project. Rules carried forward unchanged from the RTDB version,
+// do not strip when touching this: the _fbArr() array normalizer (now
+// mostly a no-op - Firestore stores real arrays, not RTDB's numeric-keyed-
+// object quirk - kept for defensive compatibility with anything written
+// before this migration), the savedAt echo guard, the 300ms write debounce,
+// and the SCHEMA_VERSION stale-block guard.
 // ============================================================================
 var _staleBlocked = false;
 function hardReload(){ location.href = location.pathname + '?v=' + Date.now(); }
@@ -895,21 +900,20 @@ function showStaleBlock(){
   o.innerHTML = '<div class="stale-block-card">This app is out of date - someone else has already saved a newer version. Reload to keep working safely (nothing already saved will be lost).<br><button onclick="hardReload()">Reload</button></div>';
   document.body.appendChild(o);
 }
-// Shared by both the RTDB module (FB, below) and the Firestore module (FS,
-// further down) - same mcdonald-budget-01 project, two database
-// technologies, one firebase.initializeApp() call between them (each
-// module checks firebase.apps.length before calling it).
+// Shared by both this module and the FS module further down - same
+// mcdonald-budget-01 project, one firebase.initializeApp() call between
+// them (each module checks firebase.apps.length before calling it).
+// databaseURL removed 2026-12-12 - RTDB is no longer used anywhere in this app.
 var FIREBASE_CONFIG = {
   apiKey:            "AIzaSyBT_eGObW-c9tBTpLqPovvSoN-Ieo-jGe8",
   authDomain:        "mcdonald-budget-01.firebaseapp.com",
   projectId:         "mcdonald-budget-01",
   storageBucket:     "mcdonald-budget-01.firebasestorage.app",
   messagingSenderId: "472291576800",
-  appId:             "1:472291576800:web:722f5e004b5e2ef5b83985",
-  databaseURL:       "https://mcdonald-budget-01-default-rtdb.firebaseio.com"
+  appId:             "1:472291576800:web:722f5e004b5e2ef5b83985"
 };
 var FB = (function(){
-  var _db=null, _ref=null, _writeTimer=null, _lastSavedAt=null, _initialized=false, _listenerOn=false;
+  var _db=null, _ref=null, _writeTimer=null, _lastSavedAt=null, _initialized=false, _listenerOn=false, _unsubscribe=null;
   function _setStatus(state,label){ var b=document.getElementById('syncBadge'), l=document.getElementById('syncLabel'); if(b) b.setAttribute('data-state',state); if(l) l.textContent=label||state; }
   function _fbArr(val){
     if(!val) return [];
@@ -935,11 +939,11 @@ var FB = (function(){
     try{
       if (typeof firebase==='undefined' || !firebase.app){ _setStatus('offline','offline'); return; }
       var app = firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG);
-      _db = firebase.database(app);
-      _ref = _db.ref('budget/ingest/current');
+      _db = firebase.firestore(app);
+      _ref = _db.collection('ingestPull').doc('current');
       _initialized = true; _setStatus('syncing','loading...');
-      _ref.once('value').then(function(snap){
-        var data = snap.val();
+      _ref.get().then(function(snap){
+        var data = snap.exists ? snap.data() : null;
         if (data && data.savedAt){
           _lastSavedAt = data.savedAt;
           if (typeof data.version==='number' && data.version>SCHEMA_VERSION){ showStaleBlock(); _setStatus('offline','out of date'); }
@@ -948,8 +952,8 @@ var FB = (function(){
         else { _setStatus('synced','synced'); }
         if (!_listenerOn){
           _listenerOn = true;
-          _ref.on('value', function(snap2){
-            var remote = snap2.val();
+          _unsubscribe = _ref.onSnapshot(function(snap2){
+            var remote = snap2.exists ? snap2.data() : null;
             if (!remote || !remote.savedAt) return;
             if (_lastSavedAt && remote.savedAt <= _lastSavedAt) return;
             _lastSavedAt = remote.savedAt;
@@ -968,8 +972,8 @@ var FB = (function(){
 // FIRESTORE MODULE - added 2026-12-06, first build of the design in
 // APP TEMPLATES/missionbudget01/DESIGN - Firestore schema proposal for
 // T1-T2-T3 budget system - 26.12.06.md. Same mcdonald-budget-01 project as
-// the RTDB module above (shared FIREBASE_CONFIG), new database technology,
-// two new collections:
+// the FB module above (shared FIREBASE_CONFIG, both Firestore as of the
+// 2026-12-12 RTDB retirement), three collections:
 //   - categoryReference/{key} - the merchant-lookup rulebook
 //     (archive_reference_full.csv), ported so it's no longer a file Chris
 //     re-uploads every session (the "loosey goosey file" problem, design
@@ -978,20 +982,18 @@ var FB = (function(){
 //     was most recently uploaded, persisted for every future session.
 //   - transactions/{txnId} - the T1 port. Written once a pull is marked
 //     ready, one doc per transaction, 1:1 field names from the design
-//     doc's "replaces T1" section. This is additive, alongside (not
-//     instead of) the existing budget/ingest/current RTDB write above - a
-//     Claude Code session still reads RTDB for the handoff build; this
-//     collection exists so the data can be reviewed/queried directly,
-//     which is the whole reason Chris asked for a real database.
+//     doc's "replaces T1" section. Distinct from FB's ingestPull/current
+//     doc above: that one is the working/staging pull (pre-commit, synced
+//     live while Chris is still categorizing); this collection is the
+//     already-committed, queryable record a Claude Code session reads for
+//     the handoff build and for direct review/reconciliation.
 //   - budgetLines (T2) / budgetBaseline (T3) are reserved in
 //     firestore.rules but NOT written here - those are populated by the
-//     Excel-side reconciliation build script (handoff_v30_build_writeplan.js
+//     Excel-side reconciliation build script (write_budgetlines_shapes123_v31.js
 //     and friends), not this ingest app. Porting that script is separate,
 //     deliberately out of scope for this pass - see PROJECT_STATUS.md.
-// Failures here are always non-fatal (caught and swallowed) - this module
-// is a enhancement layered on top of the existing RTDB+CSV flow, never a
-// replacement for it; if Firestore is slow or unreachable, the app behaves
-// exactly as it did before this module existed.
+// Failures here are always non-fatal (caught and swallowed) - if Firestore
+// is slow or unreachable, categorization still works from CSV upload alone.
 // ============================================================================
 var FS = (function(){
   var _fsDb = null, _initialized = false;
@@ -1002,7 +1004,7 @@ var FS = (function(){
       _fsDb = firebase.firestore(app);
       _initialized = true;
       loadCategoryReference();
-    } catch(e) { /* categorization still works from CSV upload + RTDB, same as before this module existed */ }
+    } catch(e) { /* categorization still works from CSV upload alone, same as before this module existed */ }
   }
   // Merges Firestore's persisted rulebook onto REF rather than replacing it,
   // so a CSV uploaded earlier in this same session (before this async load
@@ -1075,8 +1077,9 @@ var FS = (function(){
           // Fixed 2026-12-11 (was never written here at all - see
           // SYSTEM_REFERENCE.md §10 and import_review_comparison_workbook.js's
           // header note). t.tagIncomeLevel is the same field name
-          // import_review_comparison_workbook.js already writes into the RTDB
-          // staged pull when Chris edits it in Excel; default of
+          // import_review_comparison_workbook.js already writes into the
+          // staged pull (ingestPull/current as of 2026-12-12) when Chris
+          // edits it in Excel; default of
           // income_0_PAID matches the dominant real convention documented in
           // SYSTEM_REFERENCE.md §12 (267 of 288 real v30 rows) for a
           // transaction with no explicit value set.
@@ -1091,7 +1094,7 @@ var FS = (function(){
         };
         batch.set(_fsDb.collection('transactions').doc(t.id), doc, { merge:true });
       });
-      batch.commit().catch(function(){ /* non-fatal - budget/ingest/current (RTDB) is still what a Claude Code session reads to build the handoff */ });
+      batch.commit().catch(function(){ /* non-fatal - ingestPull/current is still what a Claude Code session reads to build the handoff */ });
     }
   }
   if (document.readyState==='loading') document.addEventListener('DOMContentLoaded', init); else setTimeout(init,100);
@@ -1124,7 +1127,6 @@ loadLocal();
 render();
 </script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
 </body>
 </html>

@@ -29,5 +29,31 @@ service cloud.firestore {
     match /budgetBaseline_test/{lineId} {
       allow read, write: if true;
     }
+    // Bill interaction state (tap/paid/processing), added 2026-12-12.
+    // missionbudget01's dashboard moved this off Realtime Database
+    // (budget/bills/{month}) onto its own dedicated collection here, per
+    // Chris's explicit request - kept separate from budgetLines/
+    // budgetBaseline so the dashboard's manual tap/drag/override writes can
+    // never collide with write_budgetlines_shapes123_v31.js's backup-first,
+    // upsert-only reconciliation writes. Same open-access posture.
+    match /billInteractionState/{docId} {
+      allow read, write: if true;
+    }
+    match /billInteractionState_test/{docId} {
+      allow read, write: if true;
+    }
+    // budget-ingest-app's staged pull, added 2026-12-12 - replaces the old
+    // Realtime Database path (budget/ingest/current), fully retired from
+    // this app at Chris's explicit request. Single doc `current`, same
+    // payload shape the RTDB path carried. Same open-access posture.
+    match /ingestPull/{docId} {
+      allow read, write: if true;
+    }
+    // Test-path mirror, same convention as budgetLines_test/
+    // billInteractionState_test above - used to verify the migration
+    // before pointing the real app at ingestPull/current.
+    match /ingestPull_test/{docId} {
+      allow read, write: if true;
+    }
   }
 }
