@@ -55,5 +55,55 @@ service cloud.firestore {
     match /ingestPull_test/{docId} {
       allow read, write: if true;
     }
+    // Comprehensive average-month reference (2026-12-14, Chris's request):
+    // per-subcategory averages over the real 2026 Jan-Nov transaction
+    // history (build_average_month_collection.js in
+    // _budget_ingest_analysis), used to seed/compare T2/T3 for a new or
+    // mid-month-catch-up month. Same open-access posture as every other
+    // collection here.
+    match /averageMonth/{docId} {
+      allow read, write: if true;
+    }
+    // Monthly template (2026-12-14, Chris's request): the curated,
+    // hand-editable "what a normal month contains" list, seeded from
+    // averageMonth/T3 then freely added to and adjusted - used to seed
+    // December's catch-up and every month going into 2027, kept separate
+    // from averageMonth (a recomputed diagnostic) and budgetBaseline (the
+    // live ceiling engine) so manual edits here are never silently
+    // overwritten by either. Same open-access posture as every other
+    // collection here.
+    match /monthlyTemplate/{docId} {
+      allow read, write: if true;
+    }
+    // budgetBaseline itself went month-keyed on 2026-12-14 (Chris's
+    // explicit call: "All t3 tables need month and year coded regardless
+    // of the issues") - id scheme <sub>__<priority>__<YYYYMM>, so every
+    // month's ceiling now lives on as its own doc rather than being
+    // overwritten by the next month's values. A separate
+    // budgetBaselineHistory archival collection was drafted first (see the
+    // git history on this file) but dropped once the live schema itself
+    // could hold history directly - no second collection needed.
+
+    // Weekly page account balances, added 2026-12-15 - missionbudget01's
+    // dashboard moved this off Realtime Database (budget/balances/{month})
+    // onto its own collection here, per Chris's explicit instruction to stop
+    // proposing any RTDB work. One doc per month (doc id = the same
+    // month-key string the RTDB path used), holding the whole balances map.
+    // Same open-access posture as every other collection here.
+    match /accountBalances/{monthKey} {
+      allow read, write: if true;
+    }
+    // Review page flagged-transaction notes, added 2026-12-15 - same
+    // migration as accountBalances above, replacing RTDB
+    // budget/notes/{month}/{key}. One doc per month (doc id = month-key),
+    // with an `items` subcollection mirroring the old RTDB path's {key}
+    // children one level down. Same open-access posture as every other
+    // collection here.
+    match /reviewNotes/{monthKey} {
+      allow read, write: if true;
+      match /items/{noteId} {
+        allow read, write: if true;
+      }
+    }
   }
 }
