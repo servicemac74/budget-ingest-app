@@ -1048,13 +1048,75 @@ var FS = (function(){
   // transaction, field names/semantics from the design doc's "replaces T1"
   // section. date/year are derived from the transaction's own serial, never
   // baked in separately, per the design's "never bake a year into a value"
-  // rule. Known limitation, accepted as low-stakes for a personal tool:
-  // createdAt is re-stamped (serverTimestamp + merge) on every write, so
-  // re-clicking "Mark ready" within the same pull refreshes it rather than
-  // preserving the original - avoids an extra read-before-write per
-  // transaction for something that in practice fires once per pull.
+  // rule.
+  //
+  // 2026-12-16 fix (real incident, not a hypothetical): Chris re-pulled the
+  // full Dec 1-16 range (not just the new days) - re-pulling an overlapping
+  // date range is the deliberately encouraged, hardened way to catch a
+  // same-day straggler transaction an earlier pull missed, so this must stay
+  // possible, not be blocked. But the unconditional batch.set(...,{merge:true})
+  // below used to blindly overwrite every matching id with THIS pull's own
+  // fresh categorize() guess, even for a transaction Chris had already
+  // manually corrected (via the JIT Excel tool or a one-off fix script)
+  // after a prior pull - silently reverting real categorization work back
+  // to "low-confidence". 57 live transactions regressed this way before the
+  // damage was caught and repaired (restore_dec16_regression.js, in
+  // _budget_ingest_analysis).
+  //
+  // Fix: look up which of this pull's ids already exist and are already
+  // `resolved` first, and leave those completely alone - a transaction only
+  // gets (re)written if it's either brand new (so a straggler from an
+  // overlapping re-pull still comes through) or still unresolved (so a
+  // transaction genuinely still mid-review keeps getting this pull's latest
+  // guess, same as before). This does NOT try to detect "the same real
+  // transaction under a different id" - a pending->posted description
+  // change alters the stable id itself (stableTxnId's own header comment
+  // calls this an accepted gap), so that case still comes through as a new,
+  // separate id to flag for review rather than a silent guess at whether
+  // it's really a duplicate.
+  //
+  // Same lookup also fixes a second, previously-accepted limitation:
+  // createdAt used to be re-stamped (serverTimestamp) on every write, so
+  // re-pulling an already-seen-but-still-unresolved transaction refreshed
+  // its "first seen" time. Since this function already reads each id's
+  // existing doc now, createdAt is set only the first time an id is ever
+  // written, not on every subsequent pull.
   function writeTransactions(txns){
     if (!_initialized || !txns || !txns.length) return;
+    _lookupExisting(txns.map(function(t){ return t.id; })).then(function(existing){
+      var toWrite = txns.filter(function(t){
+        var e = existing.get(t.id);
+        return !e || !e.resolved;
+      });
+      var skipped = txns.length - toWrite.length;
+      if (skipped) console.log('writeTransactions: left ' + skipped + ' already-resolved doc(s) untouched (unchanged by this pull).');
+      _writeTransactionsBatch(toWrite, existing);
+    }).catch(function(){
+      // Lookup failed (offline, etc.) - fall back to the old unconditional
+      // write rather than silently dropping this pull's data. Rare, and no
+      // worse than this function's behavior before this fix existed.
+      _writeTransactionsBatch(txns, new Map());
+    });
+  }
+  // Chunked by 10 - the Firestore 'in' query operator's documentId() limit.
+  // Returns a Map id -> { resolved: bool }, one entry per id that already
+  // exists in `transactions` (an id missing from the result map is brand new).
+  function _lookupExisting(ids){
+    var CHUNK = 10;
+    var chunks = [];
+    for (var i=0;i<ids.length;i+=CHUNK) chunks.push(ids.slice(i,i+CHUNK));
+    var existing = new Map();
+    return Promise.all(chunks.map(function(chunk){
+      return _fsDb.collection('transactions')
+        .where(firebase.firestore.FieldPath.documentId(), 'in', chunk)
+        .get()
+        .then(function(snap){
+          snap.forEach(function(doc){ existing.set(doc.id, { resolved: !!doc.data().resolved }); });
+        });
+    })).then(function(){ return existing; });
+  }
+  function _writeTransactionsBatch(txns, existing){
+    if (!txns.length) return;
     var CHUNK = 450;
     for (var i=0;i<txns.length;i+=CHUNK){
       var batch = _fsDb.batch();
@@ -1089,9 +1151,9 @@ var FS = (function(){
           resolved: !!t.resolved,
           flaggedForClaude: !!t.flaggedForClaude,
           claudeNote: t.claudeNote || '',
-          createdAt: firebase.firestore.FieldValue.serverTimestamp(),
           updatedAt: firebase.firestore.FieldValue.serverTimestamp()
         };
+        if (!existing.has(t.id)) doc.createdAt = firebase.firestore.FieldValue.serverTimestamp();
         batch.set(_fsDb.collection('transactions').doc(t.id), doc, { merge:true });
       });
       batch.commit().catch(function(){ /* non-fatal - ingestPull/current is still what a Claude Code session reads to build the handoff */ });
