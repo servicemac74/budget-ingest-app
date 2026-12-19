@@ -75,6 +75,14 @@ service cloud.firestore {
     match /monthlyTemplate/{docId} {
       allow read, write: if true;
     }
+    // Annual/non-monthly-cadence template (2026-12-18, Chris's request): home
+    // for recurring bills that are NOT due every month (quarterly, semi-
+    // annual, annual) - see resolve_annual_template.js in
+    // _budget_ingest_analysis for the read-side convention. Same open-access
+    // posture as every other collection here.
+    match /annualTemplate/{docId} {
+      allow read, write: if true;
+    }
     // budgetBaseline itself went month-keyed on 2026-12-14 (Chris's
     // explicit call: "All t3 tables need month and year coded regardless
     // of the issues") - id scheme <sub>__<priority>__<YYYYMM>, so every
