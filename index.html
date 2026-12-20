@@ -135,14 +135,22 @@ function uid(prefix){ return prefix + '-' + Math.random().toString(36).slice(2) 
 // token-overlap matching - a transaction that posts with different wording
 // than its pending version can still land as a second doc.
 function hashStr(s){ var h=5381; for (var i=0;i<s.length;i++){ h=((h*33)^s.charCodeAt(i))>>>0; } return h.toString(36); }
-function txnBaseKey(account, serial, amount, isDebit, desc){
+// pending (added 2026-12-20): a transaction parsed from a BoA file's
+// "Processing"/"Authorized" section (see parseBoAFile) is staged at the
+// pull date, not a real post date the bank hasn't assigned yet - so its id
+// is tagged "processing-" to keep it visibly, queryably distinct from a
+// normal posted transaction's id, and so it can never collide with the real
+// transaction's own id once that posts later with its actual date. See
+// FS._resolveAgainstPending() for how a later pull's real posted
+// transaction gets matched back to one of these and supersedes it.
+function txnBaseKey(account, serial, amount, isDebit, desc, pending){
   var acct = String(account||'').toLowerCase().replace(/[^a-z0-9]+/g,'');
   var amtKey = Math.round(amount*100);
   var descKey = hashStr(String(desc||'').trim().toLowerCase().replace(/\s+/g,' '));
-  return acct+'-'+serial+'-'+(isDebit?'d':'c')+amtKey+'-'+descKey;
+  return (pending?'processing-':'')+acct+'-'+serial+'-'+(isDebit?'d':'c')+amtKey+'-'+descKey;
 }
-function stableTxnId(keyCounts, account, serial, amount, isDebit, desc){
-  var base = txnBaseKey(account, serial, amount, isDebit, desc);
+function stableTxnId(keyCounts, account, serial, amount, isDebit, desc, pending){
+  var base = txnBaseKey(account, serial, amount, isDebit, desc, pending);
   var n = keyCounts.get(base) || 0;
   keyCounts.set(base, n+1);
   return 't-' + base + (n>0 ? '-'+n : '');
@@ -198,6 +206,15 @@ function parseMoney(s){
 // multi-bank-portal ingestion"). One file per account now, not one combined
 // CSV - this replaces the old parseBankCSV() entirely; the old combined
 // "stmt (N).csv" format is no longer produced by Chris's bank portals. ----
+// pullDateStr: the date a "Processing"/"Authorized" row is staged under -
+// the bank hasn't assigned a real post date yet, so Chris's own call
+// (2026-12-20: "the date on processing transactions is auto-set on the day
+// of the pull") is to use today, the day this file is actually being
+// parsed, rather than leaving it blank or guessing at a future post date.
+function pullDateStr(){
+  var d = new Date();
+  return (d.getMonth()+1)+'/'+d.getDate()+'/'+d.getFullYear();
+}
 function parseBoAFile(text, account){
   var rows = parseCSVRows(text);
   var balance = null;
@@ -208,7 +225,28 @@ function parseBoAFile(text, account){
     var row=rows[r]; var dateField=String(row[0]||'').trim();
     if (!dateField) continue;
     if (!isValidDateStr(dateField)){
-      if (dateField==='Processing' || dateField==='Authorized') pendingSkipped.push({description:row[1], amount:row[3]});
+      // Pending rows (added 2026-12-20, Chris: "we need to figure out why
+      // items in the processing are getting overlooked") - BoA has no real
+      // post date for these yet, but the row is otherwise real: description
+      // and amount are already final for almost every case BoA uses this
+      // for (ACH/card purchases - a restaurant tip adjustment is the rare
+      // exception, not handled specially here). Previously only counted
+      // (pendingSkipped.length) to flag balanceNeedsConfirmation below; now
+      // also staged as a real, categorizable transaction - tagged
+      // pending:true with a "processing-" id (see stableTxnId) - instead of
+      // being silently discarded until some future pull happens to cover
+      // the day it posts for real. See FS._resolveAgainstPending() for how
+      // a later pull's real posted row gets matched back to this one.
+      if (dateField==='Processing' || dateField==='Authorized'){
+        pendingSkipped.push({description:row[1], amount:row[3]});
+        var pDesc = row[1];
+        var pAmt = parseFloat(String(row[2]).replace(/,/g,''));
+        if (!isNaN(pAmt) && pAmt!==0){
+          var pDateStr = pullDateStr();
+          var pSerial = toSerial(pDateStr);
+          transactions.push({ id: stableTxnId(keyCounts, account, pSerial, Math.abs(pAmt), pAmt<0, pDesc, true), dateStr: pDateStr, serial: pSerial, description: pDesc, amount: Math.abs(pAmt), isDebit: pAmt<0, account: account, pending: true });
+        }
+      }
       continue;
     }
     var desc=row[1];
@@ -1083,6 +1121,18 @@ var FS = (function(){
   // written, not on every subsequent pull.
   function writeTransactions(txns){
     if (!_initialized || !txns || !txns.length) return;
+    _resolveAgainstPending(txns).then(function(resolved){
+      _applyPendingUpdates(resolved.updates);
+      _writeResolvedTxns(resolved.toWrite);
+    }).catch(function(){
+      // Pending-match lookup failed (offline, etc.) - fall back to writing
+      // this pull exactly as before the pending-match feature existed,
+      // rather than blocking it on a step that couldn't run.
+      _writeResolvedTxns(txns);
+    });
+  }
+  function _writeResolvedTxns(txns){
+    if (!txns.length) return;
     _lookupExisting(txns.map(function(t){ return t.id; })).then(function(existing){
       var toWrite = txns.filter(function(t){
         var e = existing.get(t.id);
@@ -1097,6 +1147,132 @@ var FS = (function(){
       // worse than this function's behavior before this fix existed.
       _writeTransactionsBatch(txns, new Map());
     });
+  }
+  // ---- Pending ("Processing") transaction resolution (added 2026-12-20,
+  // Chris: "we need to figure out why items in the processing are getting
+  // overlooked") ----
+  // A transaction staged from a BoA file's "Processing"/"Authorized" section
+  // (see parseBoAFile) is written with `pending:true` and an id tagged
+  // "processing-" (see stableTxnId). When a LATER pull parses that same
+  // transaction for real (now posted, with its actual date), matching it
+  // back to the pending doc can't rely on description text - confirmed
+  // 2026-12-20 against Chris's own BoA files that the wording changes
+  // between pending and posted (e.g. "PURCHASE 12/18 AMAZON MKTPLACE PMTS
+  // AMZN.COM/BILL WA" while pending vs "AMAZON MKTPL*JA0566HP3 12/15
+  // PURCHASE Amzn.com/bill WA" once posted - word order and the merchant
+  // code suffix both differ). So this matches in the priority order Chris
+  // asked for: same account + same amount + same debit/credit direction
+  // first (the only fields that reliably survive posting), then narrows by
+  // date proximity (PENDING_MATCH_WINDOW_DAYS), then - only to break a tie
+  // among more than one remaining candidate - checks for any shared
+  // significant word between the two descriptions (via normalizeDesc,
+  // already used by categorize() to strip boilerplate like "PURCHASE" and
+  // dates, so a stable merchant token like "AMAZON" or "OBSIDIAN" is what
+  // actually gets compared). Exactly one surviving candidate -> the new
+  // transaction supersedes it (same Firestore doc id reused, pending
+  // cleared, this pull's own fresh categorize() result applied - a posted
+  // description usually carries more detail than the generic pending one).
+  // Zero candidates -> nothing to resolve yet, write normally. More than one
+  // candidate even after all three filters -> don't guess which one it is;
+  // write the new transaction as its own doc, flagged for Chris's review,
+  // and leave every candidate pending doc untouched and still open.
+  var PENDING_MATCH_WINDOW_DAYS = 14;
+  var PENDING_MATCH_MIN_WORD_LEN = 4;
+  function _descSignificantWords(desc){
+    return normalizeDesc(desc).key.split(' ').filter(function(w){ return w.length>=PENDING_MATCH_MIN_WORD_LEN; });
+  }
+  function _descsShareSignificantWord(descA, descB){
+    var setB = new Set(_descSignificantWords(descB));
+    return _descSignificantWords(descA).some(function(w){ return setB.has(w); });
+  }
+  function _lookupOpenPending(){
+    return _fsDb.collection('transactions').where('pending','==',true).get().then(function(snap){
+      var out = [];
+      snap.forEach(function(doc){ out.push(Object.assign({ id: doc.id }, doc.data())); });
+      return out;
+    });
+  }
+  // Returns a promise for { toWrite, updates } - toWrite is txns with any
+  // ambiguous ones flagged (claudeNote/flaggedForClaude) but otherwise
+  // unchanged; updates is [{ id, txn }] for existing pending docs to
+  // overwrite in place (id is the EXISTING doc's id, not txn.id) instead of
+  // writing txn as a new doc.
+  function _resolveAgainstPending(txns){
+    var realTxns = txns.filter(function(t){ return !t.pending; });
+    if (!realTxns.length) return Promise.resolve({ toWrite: txns, updates: [] });
+    return _lookupOpenPending().then(function(openPending){
+      if (!openPending.length) return { toWrite: txns, updates: [] };
+      var updates = [];
+      var consumedRealIds = new Set(), consumedPendingIds = new Set();
+      realTxns.forEach(function(t){
+        var amtCents = Math.round(t.amount*100);
+        var candidates = openPending.filter(function(p){
+          return !consumedPendingIds.has(p.id)
+            && p.account === t.account
+            && !!p.debit === !!t.isDebit
+            && Math.round(((p.debit||p.credit||0))*100) === amtCents;
+        });
+        if (!candidates.length) return;
+        candidates = candidates.filter(function(p){
+          if (!p.date || typeof p.date.toDate !== 'function') return true; // can't tell - keep rather than wrongly drop
+          var pendingSerial = Math.round((p.date.toDate().getTime() - EXCEL_EPOCH_MS) / 86400000);
+          return t.serial!=null && Math.abs(t.serial - pendingSerial) <= PENDING_MATCH_WINDOW_DAYS;
+        });
+        if (!candidates.length) return;
+        if (candidates.length > 1){
+          candidates = candidates.filter(function(p){ return _descsShareSignificantWord(p.description||p.origDescription||'', t.description); });
+        }
+        if (candidates.length === 1){
+          updates.push({ id: candidates[0].id, txn: t, existing: candidates[0] });
+          consumedRealIds.add(t.id);
+          consumedPendingIds.add(candidates[0].id);
+        } else if (candidates.length > 1){
+          t.flaggedForClaude = true;
+          t.claudeNote = (t.claudeNote ? t.claudeNote+' ' : '') + 'Possible match to ' + candidates.length + ' open pending ("Processing") transactions on this account for the same amount - could not tell which one; left as its own entry for review.';
+        }
+      });
+      var toWrite = txns.filter(function(t){ return !consumedRealIds.has(t.id); });
+      return { toWrite: toWrite, updates: updates };
+    });
+  }
+  function _applyPendingUpdates(updates){
+    if (!updates || !updates.length) return;
+    var CHUNK = 450;
+    for (var i=0;i<updates.length;i+=CHUNK){
+      var batch = _fsDb.batch();
+      updates.slice(i,i+CHUNK).forEach(function(u){
+        var t = u.txn, doc;
+        if (u.existing.resolved){
+          // Same "already resolved - leave the categorization alone" rule
+          // writeTransactions() already applies everywhere else (see its
+          // header comment on the 57-doc regression this exact mistake
+          // caused before). Chris may have already reviewed/confirmed this
+          // pending doc's category while it sat open; only the
+          // posting-related fields come from the now-real transaction.
+          var dateObj = t.serial!=null ? new Date(isoFromSerial(t.serial) + 'T00:00:00Z') : null;
+          doc = {
+            origDescription: t.description || '',
+            description: t.description || '',
+            debit: t.isDebit ? t.amount : 0,
+            credit: t.isDebit ? 0 : t.amount,
+            date: dateObj ? firebase.firestore.Timestamp.fromDate(dateObj) : null,
+            week: t.serial!=null ? weekOf(t.serial) : '',
+            year: dateObj ? dateObj.getUTCFullYear() : null,
+            pending: false,
+            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+          };
+        } else {
+          // Not yet confirmed while pending - same as any other still-
+          // unresolved transaction, this pull's fresh categorize() guess
+          // (usually better now that the posted description carries more
+          // detail than the generic pending one) wins.
+          doc = _buildTxnDoc(t);
+          doc.pending = false;
+        }
+        batch.set(_fsDb.collection('transactions').doc(u.id), doc, { merge:true });
+      });
+      batch.commit().catch(function(){ /* non-fatal, same as every other write in this module */ });
+    }
   }
   // Chunked by 10 - the Firestore 'in' query operator's documentId() limit.
   // Returns a Map id -> { resolved: bool }, one entry per id that already
@@ -1115,44 +1291,55 @@ var FS = (function(){
         });
     })).then(function(){ return existing; });
   }
+  // Factored out of _writeTransactionsBatch (2026-12-20) so _applyPendingUpdates
+  // (overwriting an existing pending doc in place once its real posted
+  // transaction is matched - see _resolveAgainstPending) builds the exact
+  // same doc shape instead of a second, drifting copy of this object.
+  function _buildTxnDoc(t){
+    var dateObj = t.serial!=null ? new Date(isoFromSerial(t.serial) + 'T00:00:00Z') : null;
+    return {
+      sub: t.sub || '',
+      origDescription: t.description || '',
+      description: t.description || '',
+      debit: t.isDebit ? t.amount : 0,
+      credit: t.isDebit ? 0 : t.amount,
+      account: t.account || '',
+      date: dateObj ? firebase.firestore.Timestamp.fromDate(dateObj) : null,
+      priority: t.priority || '',
+      main: t.main || '',
+      logistics: t.logistics || '',
+      schedule: t.schedule || '',
+      week: t.serial!=null ? weekOf(t.serial) : '',
+      year: dateObj ? dateObj.getUTCFullYear() : null,
+      // Fixed 2026-12-11 (was never written here at all - see
+      // SYSTEM_REFERENCE.md §10 and import_review_comparison_workbook.js's
+      // header note). t.tagIncomeLevel is the same field name
+      // import_review_comparison_workbook.js already writes into the
+      // staged pull (ingestPull/current as of 2026-12-12) when Chris
+      // edits it in Excel; default of
+      // income_0_PAID matches the dominant real convention documented in
+      // SYSTEM_REFERENCE.md §12 (267 of 288 real v30 rows) for a
+      // transaction with no explicit value set.
+      tagIncomeLevel: t.tagIncomeLevel || 'income_0_PAID',
+      sourceRef: 'ingest-app',
+      confidence: t.confidence || '',
+      resolved: !!t.resolved,
+      flaggedForClaude: !!t.flaggedForClaude,
+      claudeNote: t.claudeNote || '',
+      // Added 2026-12-20 alongside the pending-transaction feature - true
+      // only for a staged "Processing"/"Authorized" row still awaiting its
+      // real posted match (see parseBoAFile/_resolveAgainstPending).
+      pending: !!t.pending,
+      updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+    };
+  }
   function _writeTransactionsBatch(txns, existing){
     if (!txns.length) return;
     var CHUNK = 450;
     for (var i=0;i<txns.length;i+=CHUNK){
       var batch = _fsDb.batch();
       txns.slice(i,i+CHUNK).forEach(function(t){
-        var dateObj = t.serial!=null ? new Date(isoFromSerial(t.serial) + 'T00:00:00Z') : null;
-        var doc = {
-          sub: t.sub || '',
-          origDescription: t.description || '',
-          description: t.description || '',
-          debit: t.isDebit ? t.amount : 0,
-          credit: t.isDebit ? 0 : t.amount,
-          account: t.account || '',
-          date: dateObj ? firebase.firestore.Timestamp.fromDate(dateObj) : null,
-          priority: t.priority || '',
-          main: t.main || '',
-          logistics: t.logistics || '',
-          schedule: t.schedule || '',
-          week: t.serial!=null ? weekOf(t.serial) : '',
-          year: dateObj ? dateObj.getUTCFullYear() : null,
-          // Fixed 2026-12-11 (was never written here at all - see
-          // SYSTEM_REFERENCE.md §10 and import_review_comparison_workbook.js's
-          // header note). t.tagIncomeLevel is the same field name
-          // import_review_comparison_workbook.js already writes into the
-          // staged pull (ingestPull/current as of 2026-12-12) when Chris
-          // edits it in Excel; default of
-          // income_0_PAID matches the dominant real convention documented in
-          // SYSTEM_REFERENCE.md §12 (267 of 288 real v30 rows) for a
-          // transaction with no explicit value set.
-          tagIncomeLevel: t.tagIncomeLevel || 'income_0_PAID',
-          sourceRef: 'ingest-app',
-          confidence: t.confidence || '',
-          resolved: !!t.resolved,
-          flaggedForClaude: !!t.flaggedForClaude,
-          claudeNote: t.claudeNote || '',
-          updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-        };
+        var doc = _buildTxnDoc(t);
         if (!existing.has(t.id)) doc.createdAt = firebase.firestore.FieldValue.serverTimestamp();
         batch.set(_fsDb.collection('transactions').doc(t.id), doc, { merge:true });
       });
