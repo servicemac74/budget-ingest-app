@@ -113,5 +113,14 @@ service cloud.firestore {
         allow read, write: if true;
       }
     }
+    // Closed-week markers, added 2026-12-21 - written by the new
+    // week_rollover.js (ported from the old Excel pipeline's week-end
+    // rollover design) when Chris closes out a week's weekly envelopes, and
+    // read by reconcile_month_firestore.js so a later run doesn't just
+    // regenerate the "remaining" doc it just deleted. Doc id <YYYYMM>__<week>.
+    // Same open-access posture as every other collection here.
+    match /closedWeeks/{markerId} {
+      allow read, write: if true;
+    }
   }
 }
